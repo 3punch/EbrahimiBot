@@ -3,13 +3,16 @@
 Model choice for a free GitHub Actions runner (4 vCPU / 16 GB RAM / no GPU,
 ``ubuntu-latest`` on a *public* repo):
 
-- ``runwayml/stable-diffusion-v1-5`` (~4.3 GB in fp32) + the LCM-LoRA adapter
+- ``runwayml/stable-diffusion-v1-5`` + the LCM-LoRA adapter
   (``latent-consistency/lcm-lora-sdv1-5``) with ``LCMScheduler``.
 - 512x512, 8 steps, guidance_scale=1.0. At guidance 1.0 diffusers skips
   classifier-free guidance, so each step is a single forward pass (half the
   compute) -- but negative prompts then have no effect and are ignored.
-- fp32 on CPU: fp16 weights are smaller but many ops fall back to slow paths
-  on CPU; fp32 is the predictable option and fits comfortably in 16 GB.
+- Compute in fp32 on CPU (fp16 ops fall back to slow paths there), but
+  *download* the fp16 variant (~2.1 GB instead of ~4.3 GB): diffusers casts
+  weights to ``torch_dtype`` on load, so we get fp32 compute with half the
+  download/cache-restore time and half the disk. Checkpoints without an
+  fp16 variant fall back to the default (fp32) files automatically.
 
 torch/diffusers are imported lazily inside :meth:`CpuImageGenerator._load`
 so that the cheap "check for new messages" phase of the workflow (and the
@@ -27,6 +30,21 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+
+
+def _load_base_pipeline(pipeline_cls, model_id: str, torch_dtype):
+    """Load with the fp16 variant if the checkpoint ships one (half the
+    download/cache/disk), otherwise fall back to the default variant.
+    Either way weights are cast to ``torch_dtype`` (fp32) on load."""
+    common = dict(
+        torch_dtype=torch_dtype,
+        safety_checker=None,
+        requires_safety_checker=False,
+    )
+    try:
+        return pipeline_cls.from_pretrained(model_id, variant="fp16", **common)
+    except Exception:
+        return pipeline_cls.from_pretrained(model_id, **common)
 
 
 @dataclass
@@ -66,11 +84,8 @@ class CpuImageGenerator:
         threads = self._config.torch_threads or min(4, os.cpu_count() or 1)
         torch.set_num_threads(threads)
 
-        pipe = AutoPipelineForText2Image.from_pretrained(
-            self._config.model_id,
-            torch_dtype=torch.float32,
-            safety_checker=None,
-            requires_safety_checker=False,
+        pipe = _load_base_pipeline(
+            AutoPipelineForText2Image, self._config.model_id, torch.float32
         )
         pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
         if self._config.lora_id:

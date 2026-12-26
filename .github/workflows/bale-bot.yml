@@ -1,29 +1,48 @@
 name: Bale Image Bot
 
-# GitHub Actions is NOT a server: this workflow wakes up on a cron schedule,
-# polls Bale for new prompts, generates images on the runner's CPU, replies,
-# commits the new offset back to bot_state.json, and exits.
-# Minimum cron interval on GitHub is 5 minutes and scheduled runs are often
-# delayed -- expect minutes of latency, not real-time replies.
+# ============================================================================
+# اجرای شبه-۲۴/۷ روی GitHub Actions (اقتباس از الگوی 3punch/ircbot):
+# - کرون ساعتی + concurrency بدون cancel: جاب فعلی ~۳۴۰ دقیقه می‌ماند و
+#   تریگر بعدی به‌صورت pending در صف می‌ماند تا بلافاصله بعد از خروج تمیز
+#   جاب بعدی (با کد/مدل تازه) شروع شود؛ تحویل بدون وقفه‌ی محسوس.
+# - ددلاین لایه‌ای: سقف گیت‌هاب ۳۶۰ دقیقه است؛ setup هم جزو آن حساب می‌شود.
+#   پس budget حلقه از لحظه‌ی شروع جاب (JOB_START_EPOCH، اولین step) با سقف
+#   نرم ۳۴۰ حساب می‌شود و job timeout روی ۳۵۰ است: حلقه همیشه قبل از کشته
+#   شدن توسط گیت‌هاب تمیز خارج می‌شود و offset کامیت می‌شود.
+# - داخل جاب، مدل یک بار لود می‌شود و بات با long-poll پاسخ می‌دهد (بی‌تأخیر
+#   کرون). هزینه: روی ریپوی Public رایگان است؛ روی Private این جابِ پیوسته
+#   قبض نجومی می‌سازد -- حتماً Public نگه دارید.
+# - حالت once (فقط با workflow_dispatch): مسیر قبلیِ تک‌اجرا (check ارزان +
+#   نصب و تولید فقط اگر پرامپت هست) برای تست دستی و دیباگ؛ مصرفش ناچیز است.
+# ============================================================================
 
 on:
+  push:
+    branches: [main]
   schedule:
-    - cron: "*/5 * * * *"
+    # هر ساعت: اگر یک تریگر شلوغی گیت‌هاب دور ریخته شود، تریگر بعدی <۱ ساعت
+    # بعد جاب را بالا می‌آورد؛ نسخه‌ی در صفِ pending هم جایگزین می‌شود.
+    - cron: "0 * * * *"
   workflow_dispatch:
+    inputs:
+      once:
+        description: "تک‌اجرا (check+generate) به‌جای حلقه‌ی پیوسته — برای تست دستی"
+        type: boolean
+        default: false
 
-# The bot commits bot_state.json back to this repo, so it needs write access.
+# بات offset را در bot_state.json کامیت می‌کند.
 permissions:
   contents: write
 
-# Serialize runs: two overlapping pollers would race on the offset file.
 concurrency:
   group: bale-bot-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
   BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
-  # Optional overrides: Settings > Secrets and variables > Actions > Variables
+  # اختیاری: Settings > Secrets and variables > Actions > Variables
   MODEL_ID: ${{ vars.MODEL_ID || 'runwayml/stable-diffusion-v1-5' }}
   LORA_ID: ${{ vars.LORA_ID || 'latent-consistency/lcm-lora-sdv1-5' }}
   IMAGE_SIZE: ${{ vars.IMAGE_SIZE || '512' }}
@@ -33,11 +52,17 @@ env:
 
 jobs:
   poll-and-generate:
-    # Public repo: 4 vCPU / 16 GB RAM, free. Private repo: 2 vCPU / 8 GB and
-    # billed minutes -- SD1.5 fp32 still fits in 8 GB, just slower.
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # once=۴۵ دقیقه کافی است؛ حلقه=۳۵۰ (حاشیه‌ی ۱۰ دقیقه زیر سقف ۳۶۰)
+    timeout-minutes: ${{ inputs.once && 45 || 350 }}
     steps:
+      # اولین قدم: زمان شروع جاب، تا setup هم در ددلاین حساب شود (مثل ircbot)
+      - name: Record job start time
+        id: job_start
+        run: |
+          echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+          date -u +%H:%M:%S
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -46,42 +71,71 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      # Cheap phase: stdlib only. No torch, no model download.
-      # Replies to /start//help immediately; sets has_work if a prompt waits.
-      - name: Check for pending prompts
+      # فیکس باگی که در ران واقعی دیدیم: اگر هیچ pipای اجرا نشود (مثلاً
+      # check با has_work=false)، پوشه‌ی کش pip ساخته نشده و post-step
+      # ‏setup-python جاب را قرمز می‌کرد. این mkdir آن را تضمین می‌کند.
+      - name: Ensure pip cache dir exists
+        run: mkdir -p ~/.cache/pip
+
+      - name: Check for pending prompts (once mode)
         id: check
+        if: ${{ inputs.once }}
         run: python -m bale_bot.main check
 
-      # Runner disk is only 14 GB: torch (~2 GB) + model (~4.3 GB) + the
-      # preinstalled toolchains get tight, so drop the big unused ones.
+      # دیسک رانر فقط ۱۴GB است: کش pip + کش مدل + torch را جا بدهیم.
       - name: Free disk space
-        if: steps.check.outputs.has_work == 'true'
+        if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}
         continue-on-error: true
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h .
 
+      # کلید فقط بر اساس مدل است (نه هشِ کل ورک‌فلو) تا ویرایش جزئی yaml
+      # کش ۲GB مدل را باطل نکند؛ با عوض شدن فرمت وزن‌ها v2 را به v3 عوض کنید.
       - name: Cache Hugging Face model
-        if: steps.check.outputs.has_work == 'true'
+        if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface/hub
-          key: hf-${{ env.MODEL_ID }}-${{ env.LORA_ID }}-${{ hashFiles('requirements.txt', '.github/workflows/bale-bot.yml') }}
+          key: hf-${{ env.MODEL_ID }}-${{ env.LORA_ID }}-v2
           restore-keys: |
-            hf-${{ env.MODEL_ID }}-
+            hf-${{ env.MODEL_ID }}-${{ env.LORA_ID }}-v2-
 
       - name: Install CPU torch + inference deps
-        if: steps.check.outputs.has_work == 'true'
+        if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}
         run: |
-          pip install --no-cache-dir torch==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir -r requirements.txt
+          pip install torch==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
 
-      - name: Generate and reply
-        if: steps.check.outputs.has_work == 'true'
+      # بودجه‌ی حلقه = تا دقیقه‌ی نرمِ ۳۴۰ از شروع جاب (نه از شروع پایتون)
+      - name: Compute loop budget
+        id: budget
+        if: ${{ !inputs.once }}
+        env:
+          JOB_START_EPOCH: ${{ steps.job_start.outputs.epoch }}
+        run: |
+          elapsed_min=$(( ($(date +%s) - JOB_START_EPOCH) / 60 ))
+          budget=$(( 340 - elapsed_min - 2 ))
+          [ "$budget" -lt 1 ] && budget=1
+          echo "budget_minutes=$budget" >> "$GITHUB_OUTPUT"
+          echo "job elapsed ${elapsed_min}m -> loop budget ${budget}m (soft 340 < timeout 350 < cap 360)"
+
+      # حالت پیوسته: مدل یک بار لود می‌شود؛ offset بعد از هر پیام کامیت می‌شود
+      - name: Run bot loop 24/7-style
+        if: ${{ !inputs.once }}
+        env:
+          LOOP_MAX_MINUTES: ${{ steps.budget.outputs.budget_minutes }}
+          STATE_COMMIT_EVERY_PROMPT: "true"
+          CHECK_REMOTE_MAIN: "true"
+        run: python -m bale_bot.main loop
+
+      # حالت once: ددلاین نرم ۳۵دقیقه‌ای یعنی خروج تمیز قبل از timeout چهل‌وپنج
+      - name: Generate and reply (once mode)
+        if: ${{ inputs.once && steps.check.outputs.has_work == 'true' }}
+        env:
+          RUN_DEADLINE_MINUTES: "35"
         run: python -m bale_bot.main run
 
-      # Persist the offset. Runs even if generation failed partway, so
-      # prompts that were already answered are not re-delivered.
       - name: Commit updated offset
         if: ${{ !cancelled() }}
         run: |
@@ -96,3 +150,9 @@ jobs:
           git fetch origin "$GITHUB_REF_NAME"
           git rebase FETCH_HEAD
           git push origin "HEAD:$GITHUB_REF_NAME"
+
+      - name: Diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          df -h .
+          du -sh ~/.cache/huggingface ~/.cache/pip 2>/dev/null || true

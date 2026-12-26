@@ -17,7 +17,9 @@ import io
 import json
 import os
 import secrets
-from dataclasses import dataclass, field
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from .generator import CpuImageGenerator, GeneratorConfig
@@ -30,7 +32,7 @@ HELP_TEXT = (
     "یا با دستور:\n"
     "/generate a cozy cabin in the mountains at night\n\n"
     "⚠️ مدل روی CPU اجرا می‌شه و انگلیسی‌فهمه؛ پرامپت انگلیسی نتیجه‌ی خیلی بهتری می‌ده.\n"
-    "هر تصویر حدود ۱ تا ۲ دقیقه طول می‌کشه و بات روی GitHub Actions هر چند دقیقه یک‌بار صف رو چک می‌کنه."
+    "هر تصویر حدود ۱ تا ۲ دقیقه طول می‌کشه."
 )
 EMPTY_PROMPT_TEXT = "پرامپت خالیه! بعد از /generate بنویس چی می‌خوای، مثلاً:\n/generate a cat astronaut"
 GENERATING_TEXT = "🎨 در حال تولید تصویر… چند لحظه صبر کن."
@@ -60,6 +62,7 @@ def _env_bool(name: str, default: bool) -> bool:
 @dataclass
 class PollerConfig:
     token: str = ""
+    api_base_url: str = "https://tapi.bale.ai/bot"
     state_file: Path = Path("bot_state.json")
     model_id: str = "runwayml/stable-diffusion-v1-5"
     lora_id: str = "latent-consistency/lcm-lora-sdv1-5"
@@ -70,6 +73,12 @@ class PollerConfig:
     max_per_run: int = 3
     max_prompt_chars: int = 500
     respond_plain_in_groups: bool = False
+    # Soft deadline for one-shot `run` invocations (minutes, 0 = no
+    # deadline). Checked between prompts: when exceeded, run_once stops
+    # cleanly with the offset pointing at the next pending prompt, instead
+    # of being hard-killed by the workflow timeout mid-generation (which
+    # would skip the offset-commit step and duplicate replies).
+    run_deadline_minutes: float = 0.0
 
     def validate(self) -> None:
         if self.image_size <= 0 or self.image_size % 8 != 0:
@@ -78,11 +87,14 @@ class PollerConfig:
             raise ValueError(f"IMAGE_STEPS must be >= 1, got {self.num_steps}")
         if self.max_per_run < 1:
             raise ValueError(f"MAX_PER_RUN must be >= 1, got {self.max_per_run}")
+        if self.run_deadline_minutes < 0:
+            raise ValueError(f"RUN_DEADLINE_MINUTES must be >= 0, got {self.run_deadline_minutes}")
 
     @classmethod
     def from_env(cls) -> "PollerConfig":
         cfg = cls(
             token=os.environ.get("BALE_BOT_TOKEN", ""),
+            api_base_url=os.environ.get("BALE_API_BASE_URL", cls.api_base_url),
             state_file=Path(os.environ.get("STATE_FILE", "bot_state.json")),
             model_id=os.environ.get("MODEL_ID", cls.model_id),
             lora_id=os.environ.get("LORA_ID", cls.lora_id),
@@ -93,6 +105,7 @@ class PollerConfig:
             max_per_run=_env_int("MAX_PER_RUN", cls.max_per_run),
             max_prompt_chars=_env_int("MAX_PROMPT_CHARS", cls.max_prompt_chars),
             respond_plain_in_groups=_env_bool("RESPOND_TO_PLAIN_TEXT_IN_GROUPS", False),
+            run_deadline_minutes=_env_float("RUN_DEADLINE_MINUTES", cls.run_deadline_minutes),
         )
         cfg.validate()
         return cfg
@@ -187,7 +200,15 @@ class RunSummary:
 
 
 class Poller:
-    def __init__(self, client, config: PollerConfig, generator_factory=None) -> None:
+    def __init__(
+        self,
+        client,
+        config: PollerConfig,
+        generator_factory=None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        state_hook: Callable[[], None] | None = None,
+    ) -> None:
         self._client = client
         self._config = config
         self._state = State.load(config.state_file)
@@ -195,10 +216,24 @@ class Poller:
             lambda: CpuImageGenerator(config.generator_config())
         )
         self._generator = None
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        # Called after every persisted offset (e.g. git-commit the state
+        # file from inside a long-lived GitHub Actions job). Best-effort:
+        # hook failures are logged, never fatal to polling.
+        self._state_hook = state_hook
 
     @property
     def state(self) -> State:
         return self._state
+
+    def _save_state(self) -> None:
+        self._state.save(self._config.state_file)
+        if self._state_hook is not None:
+            try:
+                self._state_hook()
+            except Exception as exc:  # noqa: BLE001 - hook is best-effort
+                print(f"[bot] state hook failed (non-fatal): {exc!r}", flush=True)
 
     def _generator_once(self):
         if self._generator is None:
@@ -240,7 +275,12 @@ class Poller:
         return True
 
     # ------------------------------------------------------------------ run
-    def run_once(self, check_only: bool = False, poll_timeout: int = 0) -> RunSummary:
+    def run_once(
+        self,
+        check_only: bool = False,
+        poll_timeout: int = 0,
+        deadline_seconds: float | None = None,
+    ) -> RunSummary:
         """Fetch one batch of updates and handle them in order.
 
         ``check_only=True`` (used by the GitHub Actions "check" step): reply
@@ -249,7 +289,16 @@ class Poller:
         advancing past it. That tells the workflow "the heavy model is
         needed" while the offset still points at the pending prompt, so the
         follow-up ``run`` step re-fetches it reliably from Bale.
+
+        ``deadline_seconds`` (defaults to ``RUN_DEADLINE_MINUTES`` from the
+        config; 0 = no deadline): checked *between* prompts. Once exceeded,
+        stop with the offset pointing at the next pending prompt so the
+        caller can exit cleanly. A single in-flight generation cannot be
+        interrupted, so it may overrun the deadline by one image.
         """
+        if deadline_seconds is None:
+            deadline_seconds = self._config.run_deadline_minutes * 60 or None
+        started = self._clock()
         summary = RunSummary()
         updates = self._client.get_updates(
             offset=self._state.offset, limit=100, timeout=poll_timeout
@@ -268,6 +317,8 @@ class Poller:
                     break  # leave offset at this update for the run step
                 if summary.attempted >= self._config.max_per_run:
                     break  # queue the rest for the next invocation
+                if deadline_seconds and self._clock() - started >= deadline_seconds:
+                    break  # soft deadline: exit cleanly, prompt stays queued
                 summary.attempted += 1
                 try:
                     if self._handle_prompt(parsed):
@@ -288,7 +339,57 @@ class Poller:
                 summary.skipped += 1
 
             self._state.offset = int(update_id) + 1
-            self._state.save(self._config.state_file)
+            self._save_state()
             summary.processed += 1
 
         return summary
+
+    # ------------------------------------------------------------- supervisor
+    def run_loop(
+        self,
+        max_minutes: float = 0,
+        poll_timeout: int = 30,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> RunSummary:
+        """Supervisor-style polling loop (the ``run_bot.sh`` pattern from
+        3punch/ircbot, in-process): poll until the soft deadline, retry
+        transient Bale/network failures with exponential backoff instead of
+        dying, and exit cleanly when ``should_stop`` fires (e.g. a new code
+        commit landed on main and the queued successor job should take
+        over). ``max_minutes=0`` means run forever (local use).
+        """
+        aggregate = RunSummary()
+        started = self._clock()
+        deadline = started + max_minutes * 60 if max_minutes > 0 else None
+        failures = 0
+        while deadline is None or self._clock() < deadline:
+            if should_stop is not None and should_stop():
+                print("[loop] stop requested (new code on remote?); exiting cleanly", flush=True)
+                break
+            try:
+                summary = self.run_once(poll_timeout=poll_timeout)
+            except Exception as exc:  # noqa: BLE001 - supervisor must survive poll failures
+                failures += 1
+                wait = min(120, 5 * 2 ** (failures - 1))  # 5s, 10s, 20s ... cap 120s
+                print(f"[loop] poll failed ({exc!r}); retry in {wait}s", flush=True)
+                self._sleep(wait)
+                continue
+            failures = 0
+            aggregate.fetched += summary.fetched
+            aggregate.processed += summary.processed
+            aggregate.skipped += summary.skipped
+            aggregate.help_replied += summary.help_replied
+            aggregate.attempted += summary.attempted
+            aggregate.generated += summary.generated
+            aggregate.errors += summary.errors
+            aggregate.has_work = aggregate.has_work or summary.has_work
+            if summary.fetched:
+                print(
+                    f"[loop] fetched={summary.fetched} processed={summary.processed} "
+                    f"attempted={summary.attempted} generated={summary.generated} "
+                    f"errors={summary.errors}",
+                    flush=True,
+                )
+            if poll_timeout == 0:
+                self._sleep(0.1)  # avoid a busy spin against instant fake/empty polls
+        return aggregate
