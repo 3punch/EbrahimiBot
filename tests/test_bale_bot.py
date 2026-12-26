@@ -718,8 +718,52 @@ class CinemaRenderTestCase(unittest.TestCase):
         arr_last = np.asarray(frames[-1]).astype(np.float32)
         diff_mid = float(np.abs(arr_mid - arr0).mean())
         diff_last = float(np.abs(arr_last - arr0).mean())
-        self.assertGreater(diff_mid, 0.5)  # parallax actually moved pixels
+        self.assertGreater(diff_mid, 3.0)  # strong parallax, not a subtle drift
         self.assertLess(diff_last, diff_mid)  # ...and came back toward the start
+
+    def test_near_plane_moves_more_than_far_plane(self):
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        from bale_bot.cinema import render_frames
+
+        img = Image.new("RGB", (160, 120), (30, 60, 120))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([10, 40, 45, 90], fill=(200, 40, 40))  # far object (left)
+        draw.rectangle([115, 40, 150, 90], fill=(230, 200, 60))  # near object (right)
+        depth = np.linspace(0, 10, 160, dtype=np.float32)[None, :].repeat(120, axis=0)
+        # Zoom/roll off: only the depth-driven travel differs between planes.
+        frames = render_frames(img, depth, half_cycles=6, zoom_range=0.0, roll_degrees=0.0)
+        arr0 = np.asarray(frames[0]).astype(np.float32)
+        peak = np.asarray(frames[6]).astype(np.float32)
+        far_diff = float(np.abs(peak[:, :55] - arr0[:, :55]).mean())
+        near_diff = float(np.abs(peak[:, 105:] - arr0[:, 105:]).mean())
+        self.assertGreater(near_diff, far_diff)
+
+    def test_inpainted_background_removes_foreground(self):
+        import numpy as np
+        from PIL import Image
+
+        from bale_bot.cinema import _inpaint_background
+
+        img = Image.new("RGB", (80, 60), (40, 80, 160))
+        for y in range(60):
+            for x in range(40, 80):
+                img.putpixel((x, y), (220, 30, 30))
+        near = np.zeros((60, 80), dtype=np.float32)
+        near[:, 40:] = 1.0  # right half is the foreground plane
+        plate = np.asarray(_inpaint_background(img, near)).astype(np.float32)
+        # The plate must not still show the red foreground on the right.
+        self.assertLess(float(plate[:, 60:, 0].mean()), 120.0)
+        self.assertGreater(float(plate[:, :20, 0].mean()), 0.0)
+
+    def test_default_loop_is_three_seconds_at_16fps(self):
+        from bale_bot.cinema import CINEMA_FPS, CINEMA_HALF_CYCLES, render_frames
+
+        img, depth = self._sample()
+        frames = render_frames(img, depth)
+        self.assertEqual(len(frames), 2 * CINEMA_HALF_CYCLES)
+        self.assertEqual(len(frames) / CINEMA_FPS, 3.0)
 
     def test_constant_depth_still_renders(self):
         import numpy as np
