@@ -42,12 +42,16 @@ env:
   PYTHONUNBUFFERED: "1"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
   BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+  # مدل قوی‌تر پیش‌فرض: SSD-1B (دیستیل SDXL). برای برگشت فوری به SD1.5
+  # ‏Variable با نام MODEL_PRESET و مقدار sd15 بگذار (جاب بعدی با آن بالا می‌آید).
+  MODEL_PRESET: ${{ vars.MODEL_PRESET || 'ssd1b' }}
   # اختیاری: Settings > Secrets and variables > Actions > Variables
-  MODEL_ID: ${{ vars.MODEL_ID || 'runwayml/stable-diffusion-v1-5' }}
-  LORA_ID: ${{ vars.LORA_ID || 'latent-consistency/lcm-lora-sdv1-5' }}
-  IMAGE_SIZE: ${{ vars.IMAGE_SIZE || '512' }}
-  IMAGE_STEPS: ${{ vars.IMAGE_STEPS || '8' }}
-  IMAGE_GUIDANCE: ${{ vars.IMAGE_GUIDANCE || '1.0' }}
+  # خالی گذاشتن این‌ها یعنی «از preset بردار» (کد).
+  MODEL_ID: ${{ vars.MODEL_ID }}
+  LORA_ID: ${{ vars.LORA_ID }}
+  IMAGE_SIZE: ${{ vars.IMAGE_SIZE }}
+  IMAGE_STEPS: ${{ vars.IMAGE_STEPS }}
+  IMAGE_GUIDANCE: ${{ vars.IMAGE_GUIDANCE }}
   MAX_PER_RUN: ${{ vars.MAX_PER_RUN || '3' }}
 
 jobs:
@@ -91,15 +95,15 @@ jobs:
           df -h .
 
       # کلید فقط بر اساس مدل است (نه هشِ کل ورک‌فلو) تا ویرایش جزئی yaml
-      # کش ۲GB مدل را باطل نکند؛ با عوض شدن فرمت وزن‌ها v2 را به v3 عوض کنید.
+      # کش مدل را باطل نکند؛ با عوض شدن فرمت وزن‌ها نسخه‌ی v3 را عوض کنید.
       - name: Cache Hugging Face model
         if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface/hub
-          key: hf-${{ env.MODEL_ID }}-${{ env.LORA_ID }}-v2
+          key: hf-${{ env.MODEL_PRESET }}-${{ env.MODEL_ID }}-v3
           restore-keys: |
-            hf-${{ env.MODEL_ID }}-${{ env.LORA_ID }}-v2-
+            hf-${{ env.MODEL_PRESET }}-${{ env.MODEL_ID }}-v3-
 
       - name: Install CPU torch + inference deps
         if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}

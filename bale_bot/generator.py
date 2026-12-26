@@ -1,29 +1,28 @@
-"""CPU-only text-to-image generation (Stable Diffusion 1.5 + LCM-LoRA).
+"""CPU-only text-to-image generation with LCM-LoRA accelerated pipelines.
 
-Model choice for a free GitHub Actions runner (4 vCPU / 16 GB RAM / no GPU,
-``ubuntu-latest`` on a *public* repo):
+Two presets (``MODEL_PRESET`` env var / repo Variable):
 
-- ``runwayml/stable-diffusion-v1-5`` + the LCM-LoRA adapter
-  (``latent-consistency/lcm-lora-sdv1-5``) with ``LCMScheduler``.
-- 512x512, 8 steps, guidance_scale=1.0. At guidance 1.0 diffusers skips
-  classifier-free guidance, so each step is a single forward pass (half the
-  compute) -- but negative prompts then have no effect and are ignored.
+- ``sd15``: ``runwayml/stable-diffusion-v1-5`` + LCM-LoRA, 512x512, 8 steps.
+  The original, lightest option (~0.98B params).
+- ``ssd1b`` (stronger, workflow default): ``segmind/SSD-1B`` + LCM-LoRA,
+  768x768 by default, 6 steps. SSD-1B is a distilled SDXL (~1.3B params,
+  ~50% smaller / ~60% faster than SDXL) with SDXL's dual text encoders and
+  much better prompt adherence at higher resolution. Full SDXL would need
+  ~14 GB just for fp32 weights (and its base repo is gated), so SSD-1B is
+  the strongest model that comfortably fits a free runner's 16 GB RAM /
+  14 GB disk. Set ``MODEL_PRESET=sd15`` to roll back instantly.
+
+Common notes:
+- At guidance_scale=1.0 diffusers skips classifier-free guidance, so each
+  step is a single forward pass -- but negative prompts then have no effect.
 - Compute in fp32 on CPU (fp16 ops fall back to slow paths there), but
-  *download* the fp16 variant (~2.1 GB instead of ~4.3 GB): diffusers casts
-  weights to ``torch_dtype`` on load, so we get fp32 compute with half the
-  download/cache-restore time and half the disk. Checkpoints without an
-  fp16 variant fall back to the default (fp32) files automatically.
+  *download* the fp16 variant: diffusers casts weights to ``torch_dtype``
+  on load, giving fp32 compute with half the download/cache/disk.
+  Checkpoints without an fp16 variant fall back to the default files.
 
 torch/diffusers are imported lazily inside :meth:`CpuImageGenerator._load`
 so that the cheap "check for new messages" phase of the workflow (and the
 unit tests) never needs the heavy dependencies installed.
-
-Trade-off vs. bigger models (SDXL ~7B total, FLUX.1-schnell 12B, Sana 1.6B
-with a 2B Gemma text encoder): those either exceed the runner's RAM/disk in
-fp32/bf16, need GGUF/quantized community builds, or take several minutes per
-image on 4 CPU cores. SD1.5+LCM is the quality/speed/reliability sweet spot
-for a CPU-only, zero-cost runner. To use a different SD1.5-family checkpoint
-(e.g. a nicer fine-tune), just set ``MODEL_ID`` -- the LCM-LoRA still applies.
 """
 
 from __future__ import annotations
@@ -56,6 +55,40 @@ class GeneratorConfig:
     guidance_scale: float = 1.0
     # 0 = auto (min(cpu_count, 4) -- runners have 4 vCPU)
     torch_threads: int = 0
+    # Slice attention to cap peak activation RAM (needed for the bigger
+    # SDXL-family UNet at 768px+ on a 16 GB runner; slight speed cost).
+    enable_attention_slicing: bool = False
+
+
+# Model presets selectable via MODEL_PRESET. Individual fields can still be
+# overridden with MODEL_ID / LORA_ID / IMAGE_SIZE / IMAGE_STEPS / IMAGE_GUIDANCE.
+PRESETS: dict[str, dict] = {
+    "sd15": dict(
+        model_id="runwayml/stable-diffusion-v1-5",
+        lora_id="latent-consistency/lcm-lora-sdv1-5",
+        image_size=512,
+        num_steps=8,
+        guidance_scale=1.0,
+        enable_attention_slicing=False,
+    ),
+    "ssd1b": dict(
+        model_id="segmind/SSD-1B",
+        lora_id="latent-consistency/lcm-lora-ssd-1b",
+        image_size=768,
+        num_steps=6,
+        guidance_scale=1.0,
+        enable_attention_slicing=True,
+    ),
+}
+
+
+def preset_config(name: str) -> GeneratorConfig:
+    try:
+        return GeneratorConfig(**PRESETS[name])
+    except KeyError:
+        raise ValueError(
+            f"unknown MODEL_PRESET {name!r}; available: {', '.join(sorted(PRESETS))}"
+        ) from None
 
 
 class CpuImageGenerator:
@@ -68,9 +101,17 @@ class CpuImageGenerator:
 
     def _cast_lora_params(self, pipe, dtype) -> None:
         """LCM-LoRA weights may be stored in fp16; cast any non-fp32
-        parameters of the UNet/text encoder before fusing so the CPU fp32
-        pipeline doesn't hit dtype-mismatch errors."""
-        for module in (pipe.unet, pipe.text_encoder):
+        parameters of the UNet/text encoders before fusing so the CPU fp32
+        pipeline doesn't hit dtype-mismatch errors. SDXL-family pipelines
+        have a second text encoder (``text_encoder_2``) that also receives
+        LoRA weights, so include it when present."""
+        for module in (
+            pipe.unet,
+            pipe.text_encoder,
+            getattr(pipe, "text_encoder_2", None),
+        ):
+            if module is None:
+                continue
             for param in module.parameters():
                 if param.dtype != dtype:
                     param.data = param.data.to(dtype)
@@ -92,6 +133,8 @@ class CpuImageGenerator:
             pipe.load_lora_weights(self._config.lora_id)
             self._cast_lora_params(pipe, torch.float32)
             pipe.fuse_lora(lora_scale=1.0)
+        if self._config.enable_attention_slicing:
+            pipe.enable_attention_slicing()
         pipe.set_progress_bar_config(disable=True)
         self._pipe = pipe
         self._torch = torch
