@@ -19,6 +19,10 @@ Common notes:
   *download* the fp16 variant: diffusers casts weights to ``torch_dtype``
   on load, giving fp32 compute with half the download/cache/disk.
   Checkpoints without an fp16 variant fall back to the default files.
+- The image-to-image pipeline used by ``/cinema`` shares the text2img
+  pipeline's components (VAE/UNet/encoders, LoRA already fused), so the
+  second pipeline object costs no extra weight memory. If it cannot be
+  derived from the loaded pipeline it falls back to a separate load.
 
 torch/diffusers are imported lazily inside :meth:`CpuImageGenerator._load`
 so that the cheap "check for new messages" phase of the workflow (and the
@@ -27,6 +31,7 @@ unit tests) never needs the heavy dependencies installed.
 
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 
@@ -97,6 +102,7 @@ class CpuImageGenerator:
     def __init__(self, config: GeneratorConfig) -> None:
         self._config = config
         self._pipe = None
+        self._img2img_pipe = None
         self._torch = None
 
     def _cast_lora_params(self, pipe, dtype) -> None:
@@ -116,18 +122,15 @@ class CpuImageGenerator:
                 if param.dtype != dtype:
                     param.data = param.data.to(dtype)
 
-    def _load(self):
-        if self._pipe is not None:
-            return self._pipe
+    def _prepare(self, pipeline_cls):
+        """Load a pipeline of ``pipeline_cls`` with LCM scheduler + LoRA."""
         import torch
-        from diffusers import AutoPipelineForText2Image, LCMScheduler
+        from diffusers import LCMScheduler
 
         threads = self._config.torch_threads or min(4, os.cpu_count() or 1)
         torch.set_num_threads(threads)
 
-        pipe = _load_base_pipeline(
-            AutoPipelineForText2Image, self._config.model_id, torch.float32
-        )
+        pipe = _load_base_pipeline(pipeline_cls, self._config.model_id, torch.float32)
         pipe.scheduler = LCMScheduler.from_config(pipe.scheduler.config)
         if self._config.lora_id:
             pipe.load_lora_weights(self._config.lora_id)
@@ -136,24 +139,97 @@ class CpuImageGenerator:
         if self._config.enable_attention_slicing:
             pipe.enable_attention_slicing()
         pipe.set_progress_bar_config(disable=True)
-        self._pipe = pipe
         self._torch = torch
         return pipe
 
-    def generate(self, prompt: str, seed: int, negative_prompt: str = ""):
+    def _load(self):
+        if self._pipe is not None:
+            return self._pipe
+        from diffusers import AutoPipelineForText2Image
+
+        self._pipe = self._prepare(AutoPipelineForText2Image)
+        return self._pipe
+
+    def _build_img2img_pipe(self, pipe):
+        """Derive the matching img2img pipeline sharing ``pipe``'s weights.
+
+        The SDXL family (text_encoder_2 present) maps to the XL img2img
+        pipeline, plain SD1.5-family to the SD img2img pipeline. Only
+        constructor parameters the loaded pipeline actually carries are
+        forwarded; the scheduler gets a fresh LCM instance.
+        """
+        from diffusers import (
+            LCMScheduler,
+            StableDiffusionImg2ImgPipeline,
+            StableDiffusionXLImg2ImgPipeline,
+        )
+
+        if hasattr(pipe, "text_encoder_2"):
+            pipeline_cls = StableDiffusionXLImg2ImgPipeline
+        else:
+            pipeline_cls = StableDiffusionImg2ImgPipeline
+        params = inspect.signature(pipeline_cls.__init__).parameters
+        kwargs = {name: getattr(pipe, name) for name in params if hasattr(pipe, name)}
+        kwargs["scheduler"] = LCMScheduler.from_config(pipe.scheduler.config)
+        return pipeline_cls(**kwargs)
+
+    def _load_img2img(self):
+        if self._img2img_pipe is not None:
+            return self._img2img_pipe
+        pipe = self._load()
+        try:
+            self._img2img_pipe = self._build_img2img_pipe(pipe)
+        except Exception as exc:  # noqa: BLE001 - fall back to a separate load
+            print(f"[generator] shared img2img derivation failed ({exc}); loading separately", flush=True)
+            from diffusers import AutoPipelineForImage2Image
+
+            self._img2img_pipe = self._prepare(AutoPipelineForImage2Image)
+        return self._img2img_pipe
+
+    def generate(self, prompt: str, seed: int, negative_prompt: str = "", size: int | None = None):
         """Generate one image and return it as a PIL Image."""
         pipe = self._load()
+        dim = size or self._config.image_size
         generator = self._torch.Generator(device="cpu").manual_seed(seed)
         kwargs = dict(
             prompt=prompt,
-            height=self._config.image_size,
-            width=self._config.image_size,
+            height=dim,
+            width=dim,
             num_inference_steps=self._config.num_steps,
             guidance_scale=self._config.guidance_scale,
             generator=generator,
         )
         # Negative prompts only take effect when CFG is on (guidance > 1),
         # which doubles the per-step cost -- off by default for CPU speed.
+        if negative_prompt and self._config.guidance_scale > 1.0:
+            kwargs["negative_prompt"] = negative_prompt
+        return pipe(**kwargs).images[0]
+
+    def generate_img2img(
+        self,
+        image,
+        prompt: str,
+        seed: int,
+        strength: float = 0.35,
+        negative_prompt: str = "",
+        size: int | None = None,
+        num_steps: int | None = None,
+    ):
+        """Transform ``image`` toward ``prompt``; strength 0..1 trades
+        fidelity to the input image against following the prompt."""
+        pipe = self._load_img2img()
+        dim = size or self._config.image_size
+        generator = self._torch.Generator(device="cpu").manual_seed(seed)
+        kwargs = dict(
+            prompt=prompt,
+            image=image,
+            height=dim,
+            width=dim,
+            strength=min(1.0, max(0.0, float(strength))),
+            num_inference_steps=num_steps or self._config.num_steps,
+            guidance_scale=self._config.guidance_scale,
+            generator=generator,
+        )
         if negative_prompt and self._config.guidance_scale > 1.0:
             kwargs["negative_prompt"] = negative_prompt
         return pipe(**kwargs).images[0]
