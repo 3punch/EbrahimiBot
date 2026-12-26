@@ -4,6 +4,7 @@ Run with:  python3 -m unittest discover -s tests -v
 No torch, no network, no Bale token needed.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -46,6 +47,7 @@ class FakeClient:
         self.updates = updates
         self.messages = []  # (chat_id, text, reply_to)
         self.photos = []  # (chat_id, bytes, filename, caption, reply_to)
+        self.videos = []  # same shape as photos
         self.chat_actions = []
 
     def get_updates(self, offset=None, limit=100, timeout=0):
@@ -60,6 +62,9 @@ class FakeClient:
 
     def send_photo(self, chat_id, photo_bytes, filename="image.jpg", caption=None, reply_to_message_id=None):
         self.photos.append((chat_id, photo_bytes, filename, caption, reply_to_message_id))
+
+    def send_video(self, chat_id, video_bytes, filename="cinema.mp4", caption=None, reply_to_message_id=None):
+        self.videos.append((chat_id, video_bytes, filename, caption, reply_to_message_id))
 
 
 def upd(update_id, text="hi", chat_id=42, chat_type="private", is_bot=False, message_id=None):
@@ -85,7 +90,8 @@ class PollerFixtures:
         self.tmp.cleanup()
 
     def make_poller(
-        self, updates, config=None, generator=None, client=None, clock=None, sleep=None, state_hook=None
+        self, updates, config=None, generator=None, client=None, clock=None, sleep=None,
+        state_hook=None, cinema_renderer=None,
     ):
         cfg = config or PollerConfig(state_file=self.state_file)
         client = client or FakeClient(updates)
@@ -103,6 +109,7 @@ class PollerFixtures:
             clock=clock,
             sleep=sleep,
             state_hook=state_hook,
+            cinema_renderer=cinema_renderer,
         )
         return poller, client, gen, factory_calls
 
@@ -195,6 +202,75 @@ class PollerTestCase(PollerFixtures, unittest.TestCase):
         self.assertEqual(factory_calls, [])
         self.assertEqual(client.photos, [])
         self.assertEqual(poller.state.offset, 2)
+
+    def test_parse_cinema_command_and_alias(self):
+        cfg = PollerConfig()
+        parsed = parse_message(upd(1, "/cinema a lake at dawn")["message"], cfg)
+        self.assertEqual(parsed.kind, "cinema")
+        self.assertEqual(parsed.prompt, "a lake at dawn")
+        parsed = parse_message(upd(1, "/photo2video a cat")["message"], cfg)
+        self.assertEqual(parsed.kind, "cinema")
+        parsed = parse_message(upd(1, "/cinema a cat", chat_type="group")["message"], cfg)
+        self.assertEqual(parsed.kind, "cinema")  # command works in groups too
+
+    def test_cinema_flow_generates_image_and_sends_video(self):
+        rendered = {}
+
+        def fake_renderer(image):
+            rendered["image"] = image
+            return b"MP4DATA"
+
+        poller, client, gen, _ = self.make_poller(
+            [upd(1, "/cinema a lake at dawn")], cinema_renderer=fake_renderer
+        )
+        summary = poller.run_once()
+        self.assertEqual(summary.generated, 1)
+        self.assertTrue(summary.has_work)
+        self.assertEqual(gen.prompts[0][0], "a lake at dawn")
+        self.assertEqual(type(rendered["image"]).__name__, "FakeImage")
+        self.assertEqual(len(client.videos), 1)
+        chat_id, data, filename, caption, reply_to = client.videos[0]
+        self.assertEqual(data, b"MP4DATA")
+        self.assertTrue(filename.startswith("cinema-") and filename.endswith(".mp4"))
+        self.assertIn("a lake at dawn", caption)
+        self.assertIn("cinema", caption)
+        self.assertEqual(reply_to, 10)
+        self.assertEqual(poller.state.offset, 2)
+        texts = [m[1] for m in client.messages]
+        self.assertTrue(any("سینمایی" in t for t in texts))
+
+    def test_cinema_empty_prompt_sends_usage_without_model(self):
+        called = []
+        poller, client, gen, factory_calls = self.make_poller(
+            [upd(1, "/cinema")], cinema_renderer=lambda image: called.append(image)
+        )
+        poller.run_once()
+        self.assertEqual(factory_calls, [])
+        self.assertEqual(called, [])
+        self.assertEqual(client.videos, [])
+        self.assertEqual(poller.state.offset, 2)
+
+    def test_cinema_failure_replies_error_and_advances(self):
+        def broken_renderer(image):
+            raise RuntimeError("encode boom")
+
+        poller, client, gen, _ = self.make_poller(
+            [upd(1, "/cinema a lake")], cinema_renderer=broken_renderer
+        )
+        summary = poller.run_once()
+        self.assertEqual(summary.errors, 1)
+        self.assertEqual(client.videos, [])
+        self.assertEqual(poller.state.offset, 2)
+        texts = [m[1] for m in client.messages]
+        self.assertTrue(any("کلیپ" in t for t in texts))
+
+    def test_check_only_cinema_counts_as_work(self):
+        updates = [upd(1, "/start"), upd(2, "/cinema a lake")]
+        poller, client, gen, factory_calls = self.make_poller(updates)
+        summary = poller.run_once(check_only=True)
+        self.assertTrue(summary.has_work)
+        self.assertEqual(factory_calls, [])
+        self.assertEqual(poller.state.offset, 2)  # stops at the cinema update
 
     def test_non_text_and_bot_messages_skipped(self):
         updates = [
@@ -607,6 +683,106 @@ class HttpIntegrationTestCase(PollerFixtures, unittest.TestCase):
         self.assertTrue(
             any(m.get("action") == "upload_photo" for m in received["messages"])
         )
+
+
+@unittest.skipUnless(
+    all(importlib.util.find_spec(m) is not None for m in ("numpy", "PIL", "imageio")),
+    "cinema light deps (numpy/PIL/imageio) not installed",
+)
+class CinemaRenderTestCase(unittest.TestCase):
+    def _sample(self):
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (160, 120), (30, 60, 120))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([60, 40, 100, 90], fill=(230, 200, 60))
+        # Larger = nearer (DA-V2 convention): right half is the near plane.
+        depth = np.linspace(0, 10, 160, dtype=np.float32)[None, :].repeat(120, axis=0)
+        return img, depth
+
+    def test_frames_pingpong_symmetry_and_motion(self):
+        import numpy as np
+
+        from bale_bot.cinema import render_frames
+
+        img, depth = self._sample()
+        frames = render_frames(img, depth, half_cycles=6)
+        self.assertEqual(len(frames), 12)  # 2*6 ping-pong frames incl. single peak
+        self.assertTrue(all(f.size == (160, 120) for f in frames))
+        # Symmetric phases produce identical frames (seamless loop).
+        self.assertEqual(frames[1].tobytes(), frames[11].tobytes())
+        self.assertEqual(frames[3].tobytes(), frames[9].tobytes())
+        arr0 = np.asarray(frames[0]).astype(np.float32)
+        arr_mid = np.asarray(frames[6]).astype(np.float32)  # phase 1.0, max shift
+        arr_last = np.asarray(frames[-1]).astype(np.float32)
+        diff_mid = float(np.abs(arr_mid - arr0).mean())
+        diff_last = float(np.abs(arr_last - arr0).mean())
+        self.assertGreater(diff_mid, 0.5)  # parallax actually moved pixels
+        self.assertLess(diff_last, diff_mid)  # ...and came back toward the start
+
+    def test_constant_depth_still_renders(self):
+        import numpy as np
+
+        from bale_bot.cinema import render_frames
+
+        img, _ = self._sample()
+        frames = render_frames(img, np.ones((120, 160), dtype=np.float32), half_cycles=3)
+        self.assertEqual(len(frames), 6)
+        self.assertGreater(float(np.asarray(frames[0]).std()), 0)
+
+    def test_encode_mp4_and_full_pipeline_with_fake_depth(self):
+        from bale_bot.cinema import encode_mp4, render_cinema_video, render_frames
+
+        img, depth = self._sample()
+        data = encode_mp4(render_frames(img, depth, half_cycles=3), fps=12)
+        self.assertEqual(data[4:8], b"ftyp")  # MP4 container signature
+        self.assertGreater(len(data), 1000)
+        full = render_cinema_video(img, depth_fn=lambda im: depth, half_cycles=3)
+        self.assertEqual(full[4:8], b"ftyp")
+
+
+class SendVideoHttpTestCase(unittest.TestCase):
+    def test_send_video_multipart_over_http(self):
+        received = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                received["path"] = self.path
+                received["body"] = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = json.dumps({"ok": True, "result": {"message_id": 7}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = BaleClient(
+                "test-token", base_url=f"http://127.0.0.1:{server.server_address[1]}/bot"
+            )
+            result = client.send_video(
+                42, b"VIDEOBYTES", filename="cinema-1.mp4",
+                caption="سلام 🎬", reply_to_message_id=5,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(result, {"message_id": 7})
+        self.assertTrue(received["path"].endswith("/sendVideo"))
+        body = received["body"]
+        self.assertIn(b'name="video"', body)
+        self.assertIn(b'filename="cinema-1.mp4"', body)
+        self.assertIn(b"VIDEOBYTES", body)
+        self.assertIn("سلام 🎬".encode("utf-8"), body)
+        self.assertIn(b'name="reply_to_message_id"', body)
 
 
 class MultipartTestCase(unittest.TestCase):

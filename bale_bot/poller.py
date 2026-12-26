@@ -31,14 +31,20 @@ HELP_TEXT = (
     "a red fox standing in fresh snow, golden hour, photorealistic\n\n"
     "یا با دستور:\n"
     "/generate a cozy cabin in the mountains at night\n\n"
+    "برای کلیپ کوتاه متحرک:\n"
+    "/cinema a mountain lake at sunrise, mist over the water\n\n"
     "⚠️ مدل روی CPU اجرا می‌شه و انگلیسی‌فهمه؛ پرامپت انگلیسی نتیجه‌ی خیلی بهتری می‌ده.\n"
     "هر تصویر بسته به مدل چند دقیقه طول می‌کشه."
 )
 EMPTY_PROMPT_TEXT = "پرامپت خالیه! بعد از /generate بنویس چی می‌خوای، مثلاً:\n/generate a cat astronaut"
+EMPTY_CINEMA_TEXT = "پرامپت خالیه! بعد از /cinema بنویس چی می‌خوای، مثلاً:\n/cinema a mountain lake at sunrise"
 GENERATING_TEXT = "🎨 در حال تولید تصویر… چند لحظه صبر کن."
+CINEMA_GENERATING_TEXT = "🎬 در حال ساخت کلیپ سینمایی… اول عکس ساخته می‌شه، بعد متحرک می‌شه."
 ERROR_TEXT = "متأسفانه تولید این تصویر ناموفق بود 😕 پرامپت دیگه‌ای امتحان کن."
+CINEMA_ERROR_TEXT = "متأسفانه ساخت این کلیپ ناموفق بود 😕 پرامپت دیگه‌ای امتحان کن."
 
 GENERATE_COMMANDS = {"/generate", "/gen", "/imagine", "/img"}
+CINEMA_COMMANDS = {"/cinema", "/photo2video"}
 HELP_COMMANDS = {"/start", "/help"}
 
 
@@ -175,7 +181,7 @@ class State:
 
 @dataclass
 class ParsedMessage:
-    kind: str  # "help" | "prompt" | "ignore"
+    kind: str  # "help" | "prompt" | "cinema" | "ignore"
     chat_id: object = None
     message_id: int | None = None
     prompt: str = ""
@@ -210,6 +216,10 @@ def parse_message(message: dict | None, config: PollerConfig) -> ParsedMessage:
         base.kind = "prompt"
         base.prompt = text[len(first_token):].strip()[: config.max_prompt_chars]
         return base
+    if command in CINEMA_COMMANDS:
+        base.kind = "cinema"
+        base.prompt = text[len(first_token):].strip()[: config.max_prompt_chars]
+        return base
 
     is_group = chat.get("type") in ("group", "supergroup", "channel")
     if is_group and not config.respond_plain_in_groups:
@@ -231,6 +241,14 @@ class RunSummary:
     has_work: bool = False  # True if any image-generation work was found
 
 
+def _default_cinema_renderer(image) -> bytes:
+    """Lazy import: cinema pulls in numpy/PIL/transformers, which the
+    cheap check phase and plain text-to-image runs should never pay for."""
+    from .cinema import render_cinema_video
+
+    return render_cinema_video(image)
+
+
 class Poller:
     def __init__(
         self,
@@ -240,6 +258,7 @@ class Poller:
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], None] | None = None,
         state_hook: Callable[[], None] | None = None,
+        cinema_renderer=None,
     ) -> None:
         self._client = client
         self._config = config
@@ -255,6 +274,7 @@ class Poller:
         # file from inside a long-lived GitHub Actions job). Best-effort:
         # hook failures are logged, never fatal to polling.
         self._state_hook = state_hook
+        self._cinema_renderer = cinema_renderer or _default_cinema_renderer
 
     @property
     def state(self) -> State:
@@ -307,6 +327,38 @@ class Poller:
         )
         return True
 
+    def _handle_cinema(self, parsed: ParsedMessage) -> bool:
+        """Generate a still, animate it (depth parallax), send as video."""
+        if not parsed.prompt:
+            self._client.send_message(parsed.chat_id, EMPTY_CINEMA_TEXT, parsed.message_id)
+            return False
+        try:
+            self._client.send_message(parsed.chat_id, CINEMA_GENERATING_TEXT, parsed.message_id)
+        except Exception:
+            pass  # cosmetic only
+        try:
+            self._client.send_chat_action(parsed.chat_id, "upload_video")
+        except Exception:
+            pass  # cosmetic only
+
+        seed = secrets.randbelow(2**31)
+        image = self._generator_once().generate(
+            parsed.prompt, seed, negative_prompt=self._config.negative_prompt
+        )
+        video_bytes = self._cinema_renderer(image)
+        caption = (
+            f"🎬 {parsed.prompt}\n"
+            f"seed: {seed} | cinema {self._gen_config.image_size}px | parallax loop"
+        )
+        self._client.send_video(
+            parsed.chat_id,
+            video_bytes,
+            filename=f"cinema-{seed}.mp4",
+            caption=caption,
+            reply_to_message_id=parsed.message_id,
+        )
+        return True
+
     # ------------------------------------------------------------------ run
     def run_once(
         self,
@@ -344,7 +396,7 @@ class Poller:
                 continue
             parsed = parse_message(update.get("message"), self._config)
 
-            if parsed.kind == "prompt":
+            if parsed.kind in ("prompt", "cinema"):
                 summary.has_work = True
                 if check_only:
                     break  # leave offset at this update for the run step
@@ -353,14 +405,16 @@ class Poller:
                 if deadline_seconds and self._clock() - started >= deadline_seconds:
                     break  # soft deadline: exit cleanly, prompt stays queued
                 summary.attempted += 1
+                handler = self._handle_prompt if parsed.kind == "prompt" else self._handle_cinema
+                error_text = ERROR_TEXT if parsed.kind == "prompt" else CINEMA_ERROR_TEXT
                 try:
-                    if self._handle_prompt(parsed):
+                    if handler(parsed):
                         summary.generated += 1
                 except Exception as exc:  # noqa: BLE001 - one bad prompt must not block the queue
                     summary.errors += 1
-                    print(f"[bot] generation failed for update {update_id}: {exc}", flush=True)
+                    print(f"[bot] {parsed.kind} failed for update {update_id}: {exc}", flush=True)
                     try:
-                        self._client.send_message(parsed.chat_id, ERROR_TEXT, parsed.message_id)
+                        self._client.send_message(parsed.chat_id, error_text, parsed.message_id)
                     except Exception:
                         pass
             elif parsed.kind == "help":

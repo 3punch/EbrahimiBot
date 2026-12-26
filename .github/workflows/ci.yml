@@ -27,7 +27,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      # تست‌ها فقط stdlib می‌خواهند (torch عمداً ایمپورت نمی‌شود)؛ نصب سنگین لازم نیست.
+      # تست‌های اصلی فقط stdlib می‌خواهند؛ تست‌های cinema وابستگی سبک می‌خواهند
+      # (torch/diffusers عمداً نصب نمی‌شوند و ایمپورتشان در تست‌ها mock شده است).
+      - name: Install light test deps (cinema)
+        run: pip install "numpy>=1.26" Pillow imageio imageio-ffmpeg
       - name: Byte-compile
         run: python -m compileall -q bale_bot tests
       - name: Unit tests
