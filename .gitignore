@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.tmp
+work/
+*.jpg
+!bot_state.json
+.pytest_cache/

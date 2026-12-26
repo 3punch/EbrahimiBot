@@ -1,0 +1,98 @@
+name: Bale Image Bot
+
+# GitHub Actions is NOT a server: this workflow wakes up on a cron schedule,
+# polls Bale for new prompts, generates images on the runner's CPU, replies,
+# commits the new offset back to bot_state.json, and exits.
+# Minimum cron interval on GitHub is 5 minutes and scheduled runs are often
+# delayed -- expect minutes of latency, not real-time replies.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+# The bot commits bot_state.json back to this repo, so it needs write access.
+permissions:
+  contents: write
+
+# Serialize runs: two overlapping pollers would race on the offset file.
+concurrency:
+  group: bale-bot-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+  BALE_BOT_TOKEN: ${{ secrets.BALE_BOT_TOKEN }}
+  # Optional overrides: Settings > Secrets and variables > Actions > Variables
+  MODEL_ID: ${{ vars.MODEL_ID || 'runwayml/stable-diffusion-v1-5' }}
+  LORA_ID: ${{ vars.LORA_ID || 'latent-consistency/lcm-lora-sdv1-5' }}
+  IMAGE_SIZE: ${{ vars.IMAGE_SIZE || '512' }}
+  IMAGE_STEPS: ${{ vars.IMAGE_STEPS || '8' }}
+  IMAGE_GUIDANCE: ${{ vars.IMAGE_GUIDANCE || '1.0' }}
+  MAX_PER_RUN: ${{ vars.MAX_PER_RUN || '3' }}
+
+jobs:
+  poll-and-generate:
+    # Public repo: 4 vCPU / 16 GB RAM, free. Private repo: 2 vCPU / 8 GB and
+    # billed minutes -- SD1.5 fp32 still fits in 8 GB, just slower.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # Cheap phase: stdlib only. No torch, no model download.
+      # Replies to /start//help immediately; sets has_work if a prompt waits.
+      - name: Check for pending prompts
+        id: check
+        run: python -m bale_bot.main check
+
+      # Runner disk is only 14 GB: torch (~2 GB) + model (~4.3 GB) + the
+      # preinstalled toolchains get tight, so drop the big unused ones.
+      - name: Free disk space
+        if: steps.check.outputs.has_work == 'true'
+        continue-on-error: true
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h .
+
+      - name: Cache Hugging Face model
+        if: steps.check.outputs.has_work == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface/hub
+          key: hf-${{ env.MODEL_ID }}-${{ env.LORA_ID }}-${{ hashFiles('requirements.txt', '.github/workflows/bale-bot.yml') }}
+          restore-keys: |
+            hf-${{ env.MODEL_ID }}-
+
+      - name: Install CPU torch + inference deps
+        if: steps.check.outputs.has_work == 'true'
+        run: |
+          pip install --no-cache-dir torch==2.6.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir -r requirements.txt
+
+      - name: Generate and reply
+        if: steps.check.outputs.has_work == 'true'
+        run: python -m bale_bot.main run
+
+      # Persist the offset. Runs even if generation failed partway, so
+      # prompts that were already answered are not re-delivered.
+      - name: Commit updated offset
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -z "$(git status --porcelain -- bot_state.json)" ]; then
+            echo "bot_state.json unchanged"
+            exit 0
+          fi
+          git add bot_state.json
+          git commit -m "chore(bot): advance bale offset [skip ci]"
+          git fetch origin "$GITHUB_REF_NAME"
+          git rebase FETCH_HEAD
+          git push origin "HEAD:$GITHUB_REF_NAME"

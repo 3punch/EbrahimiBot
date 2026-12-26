@@ -1,0 +1,12 @@
+# Heavy inference deps (installed by the workflow ONLY when a prompt is
+# pending -- the cheap "check" phase uses the standard library alone).
+# torch itself is installed separately in the workflow from the CPU wheel
+# index (torch==2.6.0+cpu); the plain PyPI wheel bundles CUDA and would
+# blow the runner's 14 GB disk.
+diffusers==0.34.0
+transformers==4.53.0
+peft==0.16.0
+accelerate==1.8.1
+huggingface_hub==0.33.0
+Pillow==11.2.1
+safetensors>=0.4.5
