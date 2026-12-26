@@ -33,12 +33,19 @@ class FakeImage:
 class FakeGenerator:
     def __init__(self, fail_substring=None):
         self.prompts = []
+        self.img2img_calls = []
         self.fail_substring = fail_substring
 
-    def generate(self, prompt, seed, negative_prompt=""):
+    def generate(self, prompt, seed, negative_prompt="", size=None):
         self.prompts.append((prompt, seed))
         if self.fail_substring and self.fail_substring in prompt:
             raise RuntimeError("boom")
+        return FakeImage()
+
+    def generate_img2img(
+        self, image, prompt, seed, strength=0.35, negative_prompt="", size=None, num_steps=None
+    ):
+        self.img2img_calls.append((prompt, seed, strength))
         return FakeImage()
 
 
@@ -212,22 +219,34 @@ class PollerTestCase(PollerFixtures, unittest.TestCase):
         self.assertEqual(parsed.kind, "cinema")
         parsed = parse_message(upd(1, "/cinema a cat", chat_type="group")["message"], cfg)
         self.assertEqual(parsed.kind, "cinema")  # command works in groups too
+        # "start | end" syntax splits into the two frame prompts.
+        parsed = parse_message(upd(1, "/cinema wide lake | close lake water")["message"], cfg)
+        self.assertEqual(parsed.prompt, "wide lake")
+        self.assertEqual(parsed.prompt_end, "close lake water")
+        parsed = parse_message(upd(1, "/cinema a lake")["message"], cfg)
+        self.assertEqual(parsed.prompt_end, "")
 
     def test_cinema_flow_generates_image_and_sends_video(self):
         rendered = {}
 
-        def fake_renderer(image):
-            rendered["image"] = image
+        def fake_renderer(generator, start_prompt, end_prompt, seed):
+            rendered["generator"] = generator
+            rendered["start_prompt"] = start_prompt
+            rendered["end_prompt"] = end_prompt
+            rendered["seed"] = seed
             return b"MP4DATA"
 
-        poller, client, gen, _ = self.make_poller(
-            [upd(1, "/cinema a lake at dawn")], cinema_renderer=fake_renderer
+        poller, client, gen, factory_calls = self.make_poller(
+            [upd(1, "/cinema a lake at dawn | same lake, close-up")], cinema_renderer=fake_renderer
         )
         summary = poller.run_once()
         self.assertEqual(summary.generated, 1)
         self.assertTrue(summary.has_work)
-        self.assertEqual(gen.prompts[0][0], "a lake at dawn")
-        self.assertEqual(type(rendered["image"]).__name__, "FakeImage")
+        self.assertEqual(len(factory_calls), 1)
+        self.assertIs(rendered["generator"], gen)
+        self.assertEqual(rendered["start_prompt"], "a lake at dawn")
+        self.assertEqual(rendered["end_prompt"], "same lake, close-up")
+        self.assertIsInstance(rendered["seed"], int)
         self.assertEqual(len(client.videos), 1)
         chat_id, data, filename, caption, reply_to = client.videos[0]
         self.assertEqual(data, b"MP4DATA")
@@ -242,7 +261,8 @@ class PollerTestCase(PollerFixtures, unittest.TestCase):
     def test_cinema_empty_prompt_sends_usage_without_model(self):
         called = []
         poller, client, gen, factory_calls = self.make_poller(
-            [upd(1, "/cinema")], cinema_renderer=lambda image: called.append(image)
+            [upd(1, "/cinema")],
+            cinema_renderer=lambda generator, start, end, seed: called.append(start),
         )
         poller.run_once()
         self.assertEqual(factory_calls, [])
@@ -251,7 +271,7 @@ class PollerTestCase(PollerFixtures, unittest.TestCase):
         self.assertEqual(poller.state.offset, 2)
 
     def test_cinema_failure_replies_error_and_advances(self):
-        def broken_renderer(image):
+        def broken_renderer(generator, start_prompt, end_prompt, seed):
             raise RuntimeError("encode boom")
 
         poller, client, gen, _ = self.make_poller(
@@ -518,10 +538,47 @@ class GeneratorLoadFakeModulesTestCase(unittest.TestCase):
             def set_progress_bar_config(self, disable=False):
                 self.calls.append(("progress", disable))
 
+        class _LCM(str):
+            pass
+
         class FakeLCM:
             @staticmethod
             def from_config(config):
-                return "LCM-SCHED"
+                value = _LCM("LCM-SCHED")
+                value.config = config
+                return value
+
+        class FakeImg2ImgPipe:
+            INIT_KWARGS = []
+
+            def __init__(
+                self,
+                vae=None,
+                text_encoder=None,
+                text_encoder_2=None,
+                tokenizer=None,
+                tokenizer_2=None,
+                unet=None,
+                scheduler=None,
+                safety_checker=None,
+                **extra,
+            ):
+                self.kwargs = dict(
+                    vae=vae,
+                    text_encoder=text_encoder,
+                    text_encoder_2=text_encoder_2,
+                    tokenizer=tokenizer,
+                    tokenizer_2=tokenizer_2,
+                    unet=unet,
+                    scheduler=scheduler,
+                    safety_checker=safety_checker,
+                )
+                FakeImg2ImgPipe.INIT_KWARGS.append(self.kwargs)
+                self.calls = []
+
+            def __call__(self, **kwargs):
+                self.calls.append(kwargs)
+                return SimpleNamespace(images=["IMG2IMG-RESULT"])
 
         fake_torch = SimpleNamespace(
             float32="fp32-sentinel",
@@ -529,7 +586,11 @@ class GeneratorLoadFakeModulesTestCase(unittest.TestCase):
             Generator=object,
         )
         fake_diffusers = SimpleNamespace(
-            AutoPipelineForText2Image=FakePipe, LCMScheduler=FakeLCM
+            AutoPipelineForText2Image=FakePipe,
+            AutoPipelineForImage2Image=FakePipe,
+            StableDiffusionImg2ImgPipeline=FakeImg2ImgPipe,
+            StableDiffusionXLImg2ImgPipeline=FakeImg2ImgPipe,
+            LCMScheduler=FakeLCM,
         )
         return fake_torch, fake_diffusers, FakePipe
 
@@ -558,6 +619,30 @@ class GeneratorLoadFakeModulesTestCase(unittest.TestCase):
         pipe, _ = self._load_with_fakes("sd15")
         self.assertNotIn(("slicing",), pipe.calls)
         self.assertIn(("lora", "latent-consistency/lcm-lora-sdv1-5"), pipe.calls)
+
+    def test_img2img_pipe_shares_components_and_clamps_strength(self):
+        fake_torch, fake_diffusers, _ = self._fake_modules()
+        fake_torch.Generator = lambda device=None: SimpleNamespace(
+            manual_seed=lambda s: ("gen", s)
+        )
+        gen = CpuImageGenerator(preset_config("ssd1b"))
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "diffusers": fake_diffusers}):
+            txt_pipe = gen._load()
+            result = gen.generate_img2img(
+                "INPUTIMG", "end prompt", 5, strength=1.7, size=256
+            )
+            img_pipe = gen._img2img_pipe
+        self.assertEqual(result, "IMG2IMG-RESULT")
+        init = fake_diffusers.StableDiffusionXLImg2ImgPipeline.INIT_KWARGS[-1]
+        self.assertIs(init["unet"], txt_pipe.unet)  # weights shared, not reloaded
+        self.assertIs(init["text_encoder_2"], txt_pipe.text_encoder_2)
+        self.assertEqual(init["scheduler"], "LCM-SCHED")
+        call = img_pipe.calls[-1]
+        self.assertEqual(call["image"], "INPUTIMG")
+        self.assertEqual(call["prompt"], "end prompt")
+        self.assertEqual(call["strength"], 1.0)  # clamped from 1.7
+        self.assertEqual((call["height"], call["width"]), (256, 256))
+        self.assertEqual(call["num_inference_steps"], 6)
 
 
 @unittest.skipUnless(shutil.which("git"), "git not available")
@@ -686,125 +771,97 @@ class HttpIntegrationTestCase(PollerFixtures, unittest.TestCase):
 
 
 @unittest.skipUnless(
-    all(importlib.util.find_spec(m) is not None for m in ("numpy", "PIL", "imageio")),
-    "cinema light deps (numpy/PIL/imageio) not installed",
+    all(importlib.util.find_spec(m) is not None for m in ("PIL", "imageio")),
+    "cinema light deps (PIL/imageio) not installed",
 )
 class CinemaRenderTestCase(unittest.TestCase):
-    def _sample(self):
-        import numpy as np
-        from PIL import Image, ImageDraw
+    class _SeqGenerator:
+        """Fake generator recording calls and returning distinct PIL images."""
 
-        img = Image.new("RGB", (160, 120), (30, 60, 120))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([60, 40, 100, 90], fill=(230, 200, 60))
-        # Larger = nearer (DA-V2 convention): right half is the near plane.
-        depth = np.linspace(0, 10, 160, dtype=np.float32)[None, :].repeat(120, axis=0)
-        return img, depth
+        def __init__(self):
+            from PIL import Image
 
-    def test_frames_pingpong_symmetry_and_motion(self):
-        import numpy as np
+            self._Image = Image
+            self.txt_calls = []
+            self.img_calls = []
+            self.produced = []
 
-        from bale_bot.cinema import render_frames
+        def _img(self, shade):
+            img = self._Image.new("RGB", (64, 48), shade)
+            self.produced.append(img)
+            return img
 
-        img, depth = self._sample()
-        frames = render_frames(img, depth, half_cycles=6)
-        self.assertEqual(len(frames), 12)  # 2*6 ping-pong frames incl. single peak
-        self.assertTrue(all(f.size == (160, 120) for f in frames))
-        # Symmetric phases produce identical frames (seamless loop).
-        self.assertEqual(frames[1].tobytes(), frames[11].tobytes())
-        self.assertEqual(frames[3].tobytes(), frames[9].tobytes())
-        arr0 = np.asarray(frames[0]).astype(np.float32)
-        arr_mid = np.asarray(frames[6]).astype(np.float32)  # phase 1.0, max shift
-        arr_last = np.asarray(frames[-1]).astype(np.float32)
-        diff_mid = float(np.abs(arr_mid - arr0).mean())
-        diff_last = float(np.abs(arr_last - arr0).mean())
-        self.assertGreater(diff_mid, 3.0)  # strong parallax, not a subtle drift
-        self.assertLess(diff_last, diff_mid)  # ...and came back toward the start
+        def generate(self, prompt, seed, negative_prompt="", size=None):
+            self.txt_calls.append((prompt, seed, size))
+            return self._img((190, 60, 60))
 
-    def test_near_plane_moves_more_than_far_plane(self):
-        import numpy as np
-        from PIL import Image, ImageDraw
+        def generate_img2img(
+            self, image, prompt, seed, strength=0.35, negative_prompt="", size=None, num_steps=None
+        ):
+            self.img_calls.append(
+                dict(
+                    image=image,
+                    prompt=prompt,
+                    seed=seed,
+                    strength=strength,
+                    size=size,
+                    num_steps=num_steps,
+                )
+            )
+            return self._img((60, 60, 190))
 
-        from bale_bot.cinema import render_frames
+    def test_frame_sequence_start_end_and_strength_ramp(self):
+        from bale_bot.cinema import END_STRENGTH, IMG2IMG_STEPS, generate_frame_sequence
 
-        img = Image.new("RGB", (160, 120), (30, 60, 120))
-        draw = ImageDraw.Draw(img)
-        draw.rectangle([10, 40, 45, 90], fill=(200, 40, 40))  # far object (left)
-        draw.rectangle([115, 40, 150, 90], fill=(230, 200, 60))  # near object (right)
-        depth = np.linspace(0, 10, 160, dtype=np.float32)[None, :].repeat(120, axis=0)
-        # Zoom/roll off: only the depth-driven travel differs between planes.
-        frames = render_frames(img, depth, half_cycles=6, zoom_range=0.0, roll_degrees=0.0)
-        arr0 = np.asarray(frames[0]).astype(np.float32)
-        peak = np.asarray(frames[6]).astype(np.float32)
-        far_diff = float(np.abs(peak[:, :55] - arr0[:, :55]).mean())
-        near_diff = float(np.abs(peak[:, 105:] - arr0[:, 105:]).mean())
-        self.assertGreater(near_diff, far_diff)
+        gen = self._SeqGenerator()
+        frames = generate_frame_sequence(
+            gen, "start scene", "end scene", 42, total_frames=6, size=64
+        )
+        self.assertEqual(len(frames), 6)
+        self.assertEqual(gen.txt_calls, [("start scene", 42, 64)])
+        # First img2img call builds the end frame; intermediates then ramp up.
+        self.assertEqual(len(gen.img_calls), 5)
+        self.assertEqual(gen.img_calls[0]["strength"], END_STRENGTH)
+        ramp = [c["strength"] for c in gen.img_calls[1:]]
+        self.assertEqual(ramp, sorted(ramp))
+        self.assertTrue(all(0 < s < END_STRENGTH for s in ramp))
+        for call in gen.img_calls:
+            self.assertEqual(call["prompt"], "end scene")
+            self.assertEqual(call["seed"], 42)
+            self.assertEqual(call["size"], 64)
+            self.assertEqual(call["num_steps"], IMG2IMG_STEPS)
+            self.assertIs(call["image"], frames[0])  # anchored to the start frame
+        self.assertIs(frames[0], gen.produced[0])  # text2img start frame first
+        self.assertIs(frames[-1], gen.produced[1])  # generated end frame last
+        self.assertIs(frames[1], gen.produced[2])
 
-    def test_inpainted_background_removes_foreground(self):
-        import numpy as np
+    def test_auto_end_prompt_when_missing(self):
+        from bale_bot.cinema import auto_end_prompt, generate_frame_sequence
+
+        gen = self._SeqGenerator()
+        frames = generate_frame_sequence(gen, "a lake", "", 7, total_frames=3, size=64)
+        self.assertEqual(len(frames), 3)
+        expected = auto_end_prompt("a lake")
+        self.assertTrue(all(c["prompt"] == expected for c in gen.img_calls))
+
+    def test_default_constants(self):
+        from bale_bot.cinema import CINEMA_FPS, CINEMA_SIZE, CINEMA_TOTAL_FRAMES
+
+        self.assertEqual(CINEMA_TOTAL_FRAMES, 24)
+        self.assertEqual(CINEMA_FPS, 16)
+        self.assertEqual(CINEMA_SIZE, 512)
+
+    def test_encode_mp4_and_full_pipeline_with_fake_generator(self):
         from PIL import Image
 
-        from bale_bot.cinema import _inpaint_background
+        from bale_bot.cinema import encode_mp4, render_cinema_video
 
-        img = Image.new("RGB", (80, 60), (40, 80, 160))
-        for y in range(60):
-            for x in range(40, 80):
-                img.putpixel((x, y), (220, 30, 30))
-        near = np.zeros((60, 80), dtype=np.float32)
-        near[:, 40:] = 1.0  # right half is the foreground plane
-        plate = np.asarray(_inpaint_background(img, near)).astype(np.float32)
-        # The plate must not still show the red foreground on the right.
-        self.assertLess(float(plate[:, 60:, 0].mean()), 120.0)
-        self.assertGreater(float(plate[:, :20, 0].mean()), 0.0)
-
-    def test_default_loop_is_four_seconds_at_16fps(self):
-        from bale_bot.cinema import (
-            CINEMA_FPS,
-            CINEMA_HALF_CYCLES,
-            DEPTH_MODEL_ID,
-            render_frames,
-        )
-
-        self.assertTrue(DEPTH_MODEL_ID.endswith("Large-hf"))
-        img, depth = self._sample()
-        frames = render_frames(img, depth)
-        self.assertEqual(len(frames), 2 * CINEMA_HALF_CYCLES)
-        self.assertEqual(len(frames) / CINEMA_FPS, 4.0)
-
-    def test_guided_filter_snaps_depth_to_image_edge(self):
-        import numpy as np
-
-        from bale_bot.cinema import _guided_filter
-
-        width = 120
-        guide = np.tile((np.arange(width) >= 40).astype(np.float32), (20, 1))
-        # Depth ramp whose transition is centred at x=70 (misaligned by 30px).
-        p = np.tile(np.clip((np.arange(width) - 40) / 60.0, 0, 1).astype(np.float32), (20, 1))
-        out = _guided_filter(guide, p, radius=4, eps=0.001)
-        left = float(out[10, 35])
-        right = float(out[10, 45])
-        self.assertGreater(right - left, 0.08)  # transition pulled toward x=40
-        self.assertLess(float(out[10, 5]), 0.25)  # far field stays far
-        self.assertGreater(float(out[10, 110]), 0.75)  # near field stays near
-
-    def test_constant_depth_still_renders(self):
-        import numpy as np
-
-        from bale_bot.cinema import render_frames
-
-        img, _ = self._sample()
-        frames = render_frames(img, np.ones((120, 160), dtype=np.float32), half_cycles=3)
-        self.assertEqual(len(frames), 6)
-        self.assertGreater(float(np.asarray(frames[0]).std()), 0)
-
-    def test_encode_mp4_and_full_pipeline_with_fake_depth(self):
-        from bale_bot.cinema import encode_mp4, render_cinema_video, render_frames
-
-        img, depth = self._sample()
-        data = encode_mp4(render_frames(img, depth, half_cycles=3), fps=12)
+        frames = [Image.new("RGB", (64, 48), (i * 40, 30, 30)) for i in (1, 2, 3)]
+        data = encode_mp4(frames, fps=12)
         self.assertEqual(data[4:8], b"ftyp")  # MP4 container signature
-        self.assertGreater(len(data), 1000)
-        full = render_cinema_video(img, depth_fn=lambda im: depth, half_cycles=3)
+        self.assertGreater(len(data), 500)
+        gen = self._SeqGenerator()
+        full = render_cinema_video(gen, "start", "end", 1, total_frames=3, size=64)
         self.assertEqual(full[4:8], b"ftyp")
 
 

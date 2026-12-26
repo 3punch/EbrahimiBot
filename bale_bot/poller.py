@@ -31,15 +31,15 @@ HELP_TEXT = (
     "a red fox standing in fresh snow, golden hour, photorealistic\n\n"
     "یا با دستور:\n"
     "/generate a cozy cabin in the mountains at night\n\n"
-    "برای کلیپ کوتاه متحرک:\n"
-    "/cinema a mountain lake at sunrise, mist over the water\n\n"
+    "برای کلیپ ویدیویی (عکس شروع و عکس پایان):\n"
+    "/cinema a lake at sunrise, wide shot | same lake, close to the water, golden light\n\n"
     "⚠️ مدل روی CPU اجرا می‌شه و انگلیسی‌فهمه؛ پرامپت انگلیسی نتیجه‌ی خیلی بهتری می‌ده.\n"
     "هر تصویر بسته به مدل چند دقیقه طول می‌کشه."
 )
 EMPTY_PROMPT_TEXT = "پرامپت خالیه! بعد از /generate بنویس چی می‌خوای، مثلاً:\n/generate a cat astronaut"
-EMPTY_CINEMA_TEXT = "پرامپت خالیه! بعد از /cinema بنویس چی می‌خوای، مثلاً:\n/cinema a mountain lake at sunrise"
+EMPTY_CINEMA_TEXT = "پرامپت خالیه! بعد از /cinema بنویس چی می‌خوای، مثلاً:\n/cinema a lake at sunrise | same lake at sunset"
 GENERATING_TEXT = "🎨 در حال تولید تصویر… چند لحظه صبر کن."
-CINEMA_GENERATING_TEXT = "🎬 در حال ساخت کلیپ سینمایی… اول عکس ساخته می‌شه، بعد متحرک می‌شه."
+CINEMA_GENERATING_TEXT = "🎬 در حال ساخت کلیپ سینمایی… اول و آخر کار جنریت می‌شه، بعد فریم‌های میانی بینشون ساخته می‌شه؛ چند دقیقه طول می‌کشه."
 ERROR_TEXT = "متأسفانه تولید این تصویر ناموفق بود 😕 پرامپت دیگه‌ای امتحان کن."
 CINEMA_ERROR_TEXT = "متأسفانه ساخت این کلیپ ناموفق بود 😕 پرامپت دیگه‌ای امتحان کن."
 
@@ -185,6 +185,7 @@ class ParsedMessage:
     chat_id: object = None
     message_id: int | None = None
     prompt: str = ""
+    prompt_end: str = ""  # /cinema only: text after "|" (end-state prompt)
 
 
 def parse_message(message: dict | None, config: PollerConfig) -> ParsedMessage:
@@ -218,7 +219,11 @@ def parse_message(message: dict | None, config: PollerConfig) -> ParsedMessage:
         return base
     if command in CINEMA_COMMANDS:
         base.kind = "cinema"
-        base.prompt = text[len(first_token):].strip()[: config.max_prompt_chars]
+        # "/cinema <start prompt> | <end prompt>" — the pipe separates the
+        # opening frame description from the closing frame description.
+        start_part, sep, end_part = text[len(first_token):].strip().partition("|")
+        base.prompt = start_part.strip()[: config.max_prompt_chars]
+        base.prompt_end = end_part.strip()[: config.max_prompt_chars] if sep else ""
         return base
 
     is_group = chat.get("type") in ("group", "supergroup", "channel")
@@ -241,12 +246,12 @@ class RunSummary:
     has_work: bool = False  # True if any image-generation work was found
 
 
-def _default_cinema_renderer(image) -> bytes:
-    """Lazy import: cinema pulls in numpy/PIL/transformers, which the
-    cheap check phase and plain text-to-image runs should never pay for."""
+def _default_cinema_renderer(generator, start_prompt: str, end_prompt: str, seed: int) -> bytes:
+    """Lazy import: cinema pulls in PIL/imageio, which the cheap check
+    phase and plain text-to-image runs should never pay for."""
     from .cinema import render_cinema_video
 
-    return render_cinema_video(image)
+    return render_cinema_video(generator, start_prompt, end_prompt, seed)
 
 
 class Poller:
@@ -328,7 +333,7 @@ class Poller:
         return True
 
     def _handle_cinema(self, parsed: ParsedMessage) -> bool:
-        """Generate a still, animate it (depth parallax), send as video."""
+        """Generate start/end frames + morph intermediates, send as video."""
         if not parsed.prompt:
             self._client.send_message(parsed.chat_id, EMPTY_CINEMA_TEXT, parsed.message_id)
             return False
@@ -342,13 +347,11 @@ class Poller:
             pass  # cosmetic only
 
         seed = secrets.randbelow(2**31)
-        image = self._generator_once().generate(
-            parsed.prompt, seed, negative_prompt=self._config.negative_prompt
-        )
-        video_bytes = self._cinema_renderer(image)
+        generator = self._generator_once()
+        video_bytes = self._cinema_renderer(generator, parsed.prompt, parsed.prompt_end, seed)
         caption = (
             f"🎬 {parsed.prompt}\n"
-            f"seed: {seed} | cinema {self._gen_config.image_size}px | parallax loop"
+            f"seed: {seed} | cinema start→end generated frames"
         )
         self._client.send_video(
             parsed.chat_id,
