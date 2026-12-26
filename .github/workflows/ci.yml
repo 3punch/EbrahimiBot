@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "arena/*"]
+  pull_request:
+    branches: [main]
+
+# CI فقط خواندنی است؛ برخلاف ورک‌فلوی بات که برای کامیت offset به write نیاز دارد.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # تست‌ها فقط stdlib می‌خواهند (torch عمداً ایمپورت نمی‌شود)؛ نصب سنگین لازم نیست.
+      - name: Byte-compile
+        run: python -m compileall -q bale_bot tests
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
