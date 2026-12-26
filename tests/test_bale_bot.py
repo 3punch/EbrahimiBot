@@ -757,13 +757,35 @@ class CinemaRenderTestCase(unittest.TestCase):
         self.assertLess(float(plate[:, 60:, 0].mean()), 120.0)
         self.assertGreater(float(plate[:, :20, 0].mean()), 0.0)
 
-    def test_default_loop_is_three_seconds_at_16fps(self):
-        from bale_bot.cinema import CINEMA_FPS, CINEMA_HALF_CYCLES, render_frames
+    def test_default_loop_is_four_seconds_at_16fps(self):
+        from bale_bot.cinema import (
+            CINEMA_FPS,
+            CINEMA_HALF_CYCLES,
+            DEPTH_MODEL_ID,
+            render_frames,
+        )
 
+        self.assertTrue(DEPTH_MODEL_ID.endswith("Large-hf"))
         img, depth = self._sample()
         frames = render_frames(img, depth)
         self.assertEqual(len(frames), 2 * CINEMA_HALF_CYCLES)
-        self.assertEqual(len(frames) / CINEMA_FPS, 3.0)
+        self.assertEqual(len(frames) / CINEMA_FPS, 4.0)
+
+    def test_guided_filter_snaps_depth_to_image_edge(self):
+        import numpy as np
+
+        from bale_bot.cinema import _guided_filter
+
+        width = 120
+        guide = np.tile((np.arange(width) >= 40).astype(np.float32), (20, 1))
+        # Depth ramp whose transition is centred at x=70 (misaligned by 30px).
+        p = np.tile(np.clip((np.arange(width) - 40) / 60.0, 0, 1).astype(np.float32), (20, 1))
+        out = _guided_filter(guide, p, radius=4, eps=0.001)
+        left = float(out[10, 35])
+        right = float(out[10, 45])
+        self.assertGreater(right - left, 0.08)  # transition pulled toward x=40
+        self.assertLess(float(out[10, 5]), 0.25)  # far field stays far
+        self.assertGreater(float(out[10, 110]), 0.75)  # near field stays near
 
     def test_constant_depth_still_renders(self):
         import numpy as np

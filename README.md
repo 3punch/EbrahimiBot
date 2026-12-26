@@ -59,7 +59,7 @@
 |---|---|
 | هر متن (چت خصوصی) | پرامپت؛ تصویر ساخته و فرستاده می‌شود |
 | `/generate a cat astronaut` | همان (`/gen` و `/imagine` هم) |
-| `/cinema a mountain lake at sunrise` | اول عکس ساخته می‌شود، بعد با پارالاکس عمق قوی (Depth Anything V2 Base؛ حرکت چندلایه‌ی دوربین + پس‌زمینه‌ی inpaint‌شده) به کلیپ ۳ ثانیه‌ای لوپ‌دار MP4 تبدیل و فرستاده می‌شود (`/photo2video` هم) |
+| `/cinema a mountain lake at sunrise` | اول عکس ساخته می‌شود، بعد با پارالاکس عمق قوی (Depth Anything V2 Large + فیلتر گایدد؛ حرکت قوسی دوربین، فوکوس‌کشی و پس‌زمینه‌ی inpaint‌شده) به کلیپ ۴ ثانیه‌ای لوپ‌دار MP4 تبدیل و فرستاده می‌شود (`/photo2video` هم) |
 | `/start` یا `/help` | پیام راهنما |
 | متن معمولی در گروه | نادیده گرفته می‌شود؛ `/generate ...` در گروه کار می‌کند |
 
@@ -93,13 +93,13 @@ python3 -m bale_bot.main run     # یک‌بار: صف را تا MAX_PER_RUN پ�
 bale_bot/
   client.py     # کلاینت API بله (فقط stdlib)
   generator.py  # presetهای sd15/ssd1b + LCM-LoRA روی CPU (دانلود fp16، محاسبه fp32)
-  cinema.py     # /cinema: عمق Depth Anything V2 Base + وارپ روبه‌جلوی پارالاکس و MP4
+  cinema.py     # /cinema: عمق Depth Anything V2 Large + پارالاکس روبه‌جلو، فوکوس‌کشی و MP4
   poller.py     # پردازش آپدیت‌ها، offset، ددلاین نرم، حلقه‌ی supervisor
   main.py       # check | run | loop + کامیت دوره‌ای state و چک «کد جدید روی main»
 .github/workflows/bale-bot.yml   # جاب پیوسته‌ی ساعتی/۳۴۰دقیقه‌ای + حالت once
 .github/workflows/ci.yml         # تست روی پایتون ۳.۱۱ تا ۳.۱۳ (دسترسی read-only)
 bot_state.json                   # آخرین update_id (توسط بات کامیت می‌شود)
-tests/                           # ۴۳ تست: واحد + presetها + cinema/MP4 + HTTP سرتاسری با سرور فیک بله + git
+tests/                           # ۴۴ تست: واحد + presetها + cinema/MP4 + HTTP سرتاسری با سرور فیک بله + git
 ```
 
 ## تست
