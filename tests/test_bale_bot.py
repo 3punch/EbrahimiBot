@@ -9,15 +9,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 from bale_bot.client import BaleError, BaleClient
-from bale_bot.generator import _load_base_pipeline
+from bale_bot.generator import CpuImageGenerator, _load_base_pipeline, preset_config
 from bale_bot.main import BOT_COMMIT_PREFIX, _git_commit_state, _make_remote_changed_checker
 from bale_bot.poller import HELP_TEXT, Poller, PollerConfig, parse_message
 
@@ -344,6 +346,142 @@ class GeneratorLoadTestCase(unittest.TestCase):
 
         self.assertEqual(_load_base_pipeline(Fp16Pipe, "m", "fp32"), "PIPE16")
         self.assertEqual(Fp16Pipe.calls, ["fp16"])
+
+
+class PresetConfigTestCase(unittest.TestCase):
+    def _from_env(self, **env):
+        with mock.patch.dict(os.environ, env, clear=True):
+            return PollerConfig.from_env()
+
+    def test_ssd1b_is_default_preset(self):
+        gen = self._from_env().generator_config()
+        self.assertEqual(gen.model_id, "segmind/SSD-1B")
+        self.assertEqual(gen.lora_id, "latent-consistency/lcm-lora-ssd-1b")
+        self.assertEqual(gen.image_size, 768)
+        self.assertEqual(gen.num_steps, 6)
+        self.assertEqual(gen.guidance_scale, 1.0)
+        self.assertTrue(gen.enable_attention_slicing)
+
+    def test_sd15_preset_rollback(self):
+        gen = self._from_env(MODEL_PRESET="sd15").generator_config()
+        self.assertEqual(gen.model_id, "runwayml/stable-diffusion-v1-5")
+        self.assertEqual(gen.image_size, 512)
+        self.assertEqual(gen.num_steps, 8)
+        self.assertFalse(gen.enable_attention_slicing)
+
+    def test_explicit_env_overrides_preset(self):
+        gen = self._from_env(
+            MODEL_PRESET="ssd1b", IMAGE_SIZE="1024", IMAGE_STEPS="4", IMAGE_GUIDANCE="0"
+        ).generator_config()
+        self.assertEqual(gen.image_size, 1024)
+        self.assertEqual(gen.num_steps, 4)
+        self.assertEqual(gen.guidance_scale, 0.0)
+        self.assertEqual(gen.model_id, "segmind/SSD-1B")  # untouched preset field
+
+    def test_lora_none_disables_adapter(self):
+        gen = self._from_env(LORA_ID="none").generator_config()
+        self.assertEqual(gen.lora_id, "")
+
+    def test_unknown_preset_raises(self):
+        with self.assertRaises(ValueError):
+            self._from_env(MODEL_PRESET="flux")
+
+    def test_direct_config_defaults_to_ssd1b(self):
+        self.assertEqual(PollerConfig().generator_config().model_id, "segmind/SSD-1B")
+
+
+class GeneratorLoadFakeModulesTestCase(unittest.TestCase):
+    """Exercise CpuImageGenerator._load with fake torch/diffusers modules."""
+
+    def _fake_modules(self):
+        class _Data:
+            def __init__(self, owner):
+                self.owner = owner
+
+            def to(self, dtype):
+                self.owner.converted_to = dtype
+                return self
+
+        class _Param:
+            def __init__(self, dtype):
+                self.dtype = dtype
+                self.data = _Data(self)
+                self.converted_to = None
+
+        class _Module:
+            def __init__(self, params):
+                self._params = params
+
+            def parameters(self):
+                return iter(self._params)
+
+        class FakePipe:
+            CALLS = []
+
+            def __init__(self):
+                self.scheduler = SimpleNamespace(config={})
+                self.unet = _Module([_Param("fp16")])
+                self.text_encoder = _Module([])
+                self.text_encoder_2 = _Module([_Param("fp16")])
+                self.calls = []
+
+            @classmethod
+            def from_pretrained(cls, model_id, variant=None, **kwargs):
+                cls.CALLS.append((model_id, variant, kwargs))
+                return cls()
+
+            def load_lora_weights(self, adapter_id):
+                self.calls.append(("lora", adapter_id))
+
+            def fuse_lora(self, lora_scale=1.0):
+                self.calls.append(("fuse", lora_scale))
+
+            def enable_attention_slicing(self):
+                self.calls.append(("slicing",))
+
+            def set_progress_bar_config(self, disable=False):
+                self.calls.append(("progress", disable))
+
+        class FakeLCM:
+            @staticmethod
+            def from_config(config):
+                return "LCM-SCHED"
+
+        fake_torch = SimpleNamespace(
+            float32="fp32-sentinel",
+            set_num_threads=lambda n: None,
+            Generator=object,
+        )
+        fake_diffusers = SimpleNamespace(
+            AutoPipelineForText2Image=FakePipe, LCMScheduler=FakeLCM
+        )
+        return fake_torch, fake_diffusers, FakePipe
+
+    def _load_with_fakes(self, preset_name):
+        fake_torch, fake_diffusers, FakePipe = self._fake_modules()
+        gen = CpuImageGenerator(preset_config(preset_name))
+        with mock.patch.dict(sys.modules, {"torch": fake_torch, "diffusers": fake_diffusers}):
+            pipe = gen._load()
+        return pipe, FakePipe
+
+    def test_ssd1b_load_casts_both_text_encoders_and_slices_attention(self):
+        pipe, FakePipe = self._load_with_fakes("ssd1b")
+        model_id, variant, kwargs = FakePipe.CALLS[0]
+        self.assertEqual(model_id, "segmind/SSD-1B")
+        self.assertEqual(variant, "fp16")
+        self.assertEqual(kwargs["torch_dtype"], "fp32-sentinel")
+        self.assertIsNone(kwargs["safety_checker"])
+        self.assertEqual(pipe.scheduler, "LCM-SCHED")
+        self.assertIn(("lora", "latent-consistency/lcm-lora-ssd-1b"), pipe.calls)
+        self.assertIn(("fuse", 1.0), pipe.calls)
+        self.assertIn(("slicing",), pipe.calls)
+        self.assertEqual(pipe.unet._params[0].converted_to, "fp32-sentinel")
+        self.assertEqual(pipe.text_encoder_2._params[0].converted_to, "fp32-sentinel")
+
+    def test_sd15_load_does_not_slice_attention(self):
+        pipe, _ = self._load_with_fakes("sd15")
+        self.assertNotIn(("slicing",), pipe.calls)
+        self.assertIn(("lora", "latent-consistency/lcm-lora-sdv1-5"), pipe.calls)
 
 
 @unittest.skipUnless(shutil.which("git"), "git not available")

@@ -19,10 +19,10 @@ import os
 import secrets
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .generator import CpuImageGenerator, GeneratorConfig
+from .generator import PRESETS, CpuImageGenerator, GeneratorConfig, preset_config
 
 HELP_TEXT = (
     "سلام! 🎨\n"
@@ -32,7 +32,7 @@ HELP_TEXT = (
     "یا با دستور:\n"
     "/generate a cozy cabin in the mountains at night\n\n"
     "⚠️ مدل روی CPU اجرا می‌شه و انگلیسی‌فهمه؛ پرامپت انگلیسی نتیجه‌ی خیلی بهتری می‌ده.\n"
-    "هر تصویر حدود ۱ تا ۲ دقیقه طول می‌کشه."
+    "هر تصویر بسته به مدل چند دقیقه طول می‌کشه."
 )
 EMPTY_PROMPT_TEXT = "پرامپت خالیه! بعد از /generate بنویس چی می‌خوای، مثلاً:\n/generate a cat astronaut"
 GENERATING_TEXT = "🎨 در حال تولید تصویر… چند لحظه صبر کن."
@@ -52,6 +52,16 @@ def _env_float(name: str, default: float) -> float:
     return default if raw in (None, "") else float(raw)
 
 
+def _env_int_or_none(name: str) -> int | None:
+    raw = os.environ.get(name)
+    return None if raw in (None, "") else int(raw)
+
+
+def _env_float_or_none(name: str) -> float | None:
+    raw = os.environ.get(name)
+    return None if raw in (None, "") else float(raw)
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw in (None, ""):
@@ -64,11 +74,14 @@ class PollerConfig:
     token: str = ""
     api_base_url: str = "https://tapi.bale.ai/bot"
     state_file: Path = Path("bot_state.json")
-    model_id: str = "runwayml/stable-diffusion-v1-5"
-    lora_id: str = "latent-consistency/lcm-lora-sdv1-5"
-    image_size: int = 512
-    num_steps: int = 8
-    guidance_scale: float = 1.0
+    # Model preset ("sd15" | "ssd1b", see generator.PRESETS). The fields
+    # below are explicit overrides; None/""/0 means "take it from the preset".
+    model_preset: str = "ssd1b"
+    model_id: str | None = None
+    lora_id: str | None = None  # "none" env -> "" (disable the LCM-LoRA)
+    image_size: int | None = None
+    num_steps: int | None = None
+    guidance_scale: float | None = None
     negative_prompt: str = ""
     max_per_run: int = 3
     max_prompt_chars: int = 500
@@ -81,9 +94,13 @@ class PollerConfig:
     run_deadline_minutes: float = 0.0
 
     def validate(self) -> None:
-        if self.image_size <= 0 or self.image_size % 8 != 0:
+        if self.model_preset not in PRESETS:
+            raise ValueError(
+                f"MODEL_PRESET must be one of {sorted(PRESETS)}, got {self.model_preset!r}"
+            )
+        if self.image_size is not None and (self.image_size <= 0 or self.image_size % 8 != 0):
             raise ValueError(f"IMAGE_SIZE must be a positive multiple of 8, got {self.image_size}")
-        if self.num_steps < 1:
+        if self.num_steps is not None and self.num_steps < 1:
             raise ValueError(f"IMAGE_STEPS must be >= 1, got {self.num_steps}")
         if self.max_per_run < 1:
             raise ValueError(f"MAX_PER_RUN must be >= 1, got {self.max_per_run}")
@@ -92,15 +109,23 @@ class PollerConfig:
 
     @classmethod
     def from_env(cls) -> "PollerConfig":
+        raw_lora = os.environ.get("LORA_ID")
+        if raw_lora in (None, ""):
+            lora_id = None  # from preset
+        elif raw_lora.strip().lower() in ("none", "off", "no"):
+            lora_id = ""  # explicitly disabled
+        else:
+            lora_id = raw_lora
         cfg = cls(
             token=os.environ.get("BALE_BOT_TOKEN", ""),
             api_base_url=os.environ.get("BALE_API_BASE_URL", cls.api_base_url),
             state_file=Path(os.environ.get("STATE_FILE", "bot_state.json")),
-            model_id=os.environ.get("MODEL_ID", cls.model_id),
-            lora_id=os.environ.get("LORA_ID", cls.lora_id),
-            image_size=_env_int("IMAGE_SIZE", cls.image_size),
-            num_steps=_env_int("IMAGE_STEPS", cls.num_steps),
-            guidance_scale=_env_float("IMAGE_GUIDANCE", cls.guidance_scale),
+            model_preset=os.environ.get("MODEL_PRESET") or cls.model_preset,
+            model_id=os.environ.get("MODEL_ID") or None,
+            lora_id=lora_id,
+            image_size=_env_int_or_none("IMAGE_SIZE"),
+            num_steps=_env_int_or_none("IMAGE_STEPS"),
+            guidance_scale=_env_float_or_none("IMAGE_GUIDANCE"),
             negative_prompt=os.environ.get("NEGATIVE_PROMPT", ""),
             max_per_run=_env_int("MAX_PER_RUN", cls.max_per_run),
             max_prompt_chars=_env_int("MAX_PROMPT_CHARS", cls.max_prompt_chars),
@@ -111,13 +136,20 @@ class PollerConfig:
         return cfg
 
     def generator_config(self) -> GeneratorConfig:
-        return GeneratorConfig(
-            model_id=self.model_id,
-            lora_id=self.lora_id,
-            image_size=self.image_size,
-            num_steps=self.num_steps,
-            guidance_scale=self.guidance_scale,
-        )
+        """Resolve preset + explicit overrides into a concrete config."""
+        base = preset_config(self.model_preset)
+        overrides = {}
+        if self.model_id is not None:
+            overrides["model_id"] = self.model_id
+        if self.lora_id is not None:
+            overrides["lora_id"] = self.lora_id
+        if self.image_size is not None:
+            overrides["image_size"] = self.image_size
+        if self.num_steps is not None:
+            overrides["num_steps"] = self.num_steps
+        if self.guidance_scale is not None:
+            overrides["guidance_scale"] = self.guidance_scale
+        return replace(base, **overrides)
 
 
 @dataclass
@@ -212,8 +244,9 @@ class Poller:
         self._client = client
         self._config = config
         self._state = State.load(config.state_file)
+        self._gen_config = config.generator_config()
         self._generator_factory = generator_factory or (
-            lambda: CpuImageGenerator(config.generator_config())
+            lambda: CpuImageGenerator(self._gen_config)
         )
         self._generator = None
         self._clock = clock or time.monotonic
@@ -263,7 +296,7 @@ class Poller:
         image.save(buffer, format="JPEG", quality=90)
         caption = (
             f"🎨 {parsed.prompt}\n"
-            f"seed: {seed} | {self._config.image_size}px | {self._config.num_steps} steps"
+            f"seed: {seed} | {self._gen_config.image_size}px | {self._gen_config.num_steps} steps"
         )
         self._client.send_photo(
             parsed.chat_id,
