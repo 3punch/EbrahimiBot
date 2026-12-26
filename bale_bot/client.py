@@ -114,11 +114,14 @@ class BaleClient:
     def send_chat_action(self, chat_id, action: str = "upload_photo"):
         return self._request("sendChatAction", {"chat_id": chat_id, "action": action})
 
-    def send_photo(
+    def _send_file(
         self,
+        method: str,
+        file_field: str,
         chat_id,
-        photo_bytes: bytes,
-        filename: str = "image.jpg",
+        data_bytes: bytes,
+        filename: str,
+        content_type: str,
         caption: str | None = None,
         reply_to_message_id: int | None = None,
     ):
@@ -127,11 +130,13 @@ class BaleClient:
             fields["caption"] = caption
         if reply_to_message_id is not None:
             fields["reply_to_message_id"] = str(reply_to_message_id)
-        body, content_type = self._encode_multipart(fields, "photo", filename, photo_bytes)
+        body, multipart_type = self._encode_multipart(
+            fields, file_field, filename, data_bytes, content_type=content_type
+        )
         request = urllib.request.Request(
-            f"{self._base}sendPhoto",
+            f"{self._base}{method}",
             data=body,
-            headers={"Content-Type": content_type},
+            headers={"Content-Type": multipart_type},
             method="POST",
         )
         last_error: Exception | None = None
@@ -142,16 +147,42 @@ class BaleClient:
                 break
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace") if exc.fp else ""
-                last_error = BaleError(f"sendPhoto failed: HTTP {exc.code} {detail[:300]}")
+                last_error = BaleError(f"{method} failed: HTTP {exc.code} {detail[:300]}")
                 if exc.code < 500 or attempt >= self._max_retries:
                     raise last_error from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                last_error = BaleError(f"sendPhoto failed: {exc}")
+                last_error = BaleError(f"{method} failed: {exc}")
                 if attempt >= self._max_retries:
                     raise last_error from exc
             time.sleep(2**attempt)
         else:  # pragma: no cover
-            raise last_error or BaleError("sendPhoto failed")
+            raise last_error or BaleError(f"{method} failed")
         if not data.get("ok"):
-            raise BaleError(f"sendPhoto returned ok=false: {data.get('description', data)}")
+            raise BaleError(f"{method} returned ok=false: {data.get('description', data)}")
         return data.get("result")
+
+    def send_photo(
+        self,
+        chat_id,
+        photo_bytes: bytes,
+        filename: str = "image.jpg",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+    ):
+        return self._send_file(
+            "sendPhoto", "photo", chat_id, photo_bytes, filename, "image/jpeg",
+            caption=caption, reply_to_message_id=reply_to_message_id,
+        )
+
+    def send_video(
+        self,
+        chat_id,
+        video_bytes: bytes,
+        filename: str = "cinema.mp4",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+    ):
+        return self._send_file(
+            "sendVideo", "video", chat_id, video_bytes, filename, "video/mp4",
+            caption=caption, reply_to_message_id=reply_to_message_id,
+        )

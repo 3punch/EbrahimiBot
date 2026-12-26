@@ -95,15 +95,16 @@ jobs:
           df -h .
 
       # کلید فقط بر اساس مدل است (نه هشِ کل ورک‌فلو) تا ویرایش جزئی yaml
-      # کش مدل را باطل نکند؛ با عوض شدن فرمت وزن‌ها نسخه‌ی v3 را عوض کنید.
+      # کش مدل را باطل نکند؛ با عوض شدن فرمت وزن‌ها نسخه‌ی v4 را عوض کنید.
+      # (v4: مدل عمق Depth Anything برای /cinema هم داخل همین کش ذخیره می‌شود)
       - name: Cache Hugging Face model
         if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/huggingface/hub
-          key: hf-${{ env.MODEL_PRESET }}-${{ env.MODEL_ID }}-v3
+          key: hf-${{ env.MODEL_PRESET }}-${{ env.MODEL_ID }}-v4
           restore-keys: |
-            hf-${{ env.MODEL_PRESET }}-${{ env.MODEL_ID }}-v3-
+            hf-${{ env.MODEL_PRESET }}-${{ env.MODEL_ID }}-v4-
 
       - name: Install CPU torch + inference deps
         if: ${{ !inputs.once || steps.check.outputs.has_work == 'true' }}

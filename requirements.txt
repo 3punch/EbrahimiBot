@@ -10,3 +10,8 @@ accelerate==1.8.1
 huggingface_hub==0.33.0
 Pillow==11.2.1
 safetensors>=0.4.5
+# /cinema: depth-parallax video rendering (numpy is also a torch dep;
+# imageio-ffmpeg ships a static ffmpeg binary, no system ffmpeg needed)
+numpy>=1.26
+imageio==2.39.0
+imageio-ffmpeg==0.8.2
